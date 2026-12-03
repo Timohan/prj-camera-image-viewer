@@ -79,8 +79,20 @@ public:
                                     // (objectOutputCount() of pixel_label.h), needs objectOutput, trained on the GPU
         bool subSurfaceOutput = false;  // true: every pixel has also the sub-surface outputs (SUB_SURFACE_OUTPUT_COUNT of
                                         // pixel_label.h) after the object outputs, needs objectOutput, trained on the GPU
+        bool structureOutput = false;   // true: every pixel has also the structure outputs (STRUCTURE_OUTPUT_COUNT of
+                                        // pixel_label.h: object id, kind of the object, edge types) after the
+                                        // sub-surface outputs, needs subSurfaceOutput, trained on the GPU
+        bool multipleIds = false;       // true: every pixel has also the multiple ids of the edge pixels
+                                        // (MULTI_ID_OUTPUT_COUNT of pixel_label.h: the ids of the neighbour faces it
+                                        // touches) after the structure outputs, needs subSurfaceOutput, trained on the GPU
+        bool objectCoordinates = false; // true: every pixel has also the object coordinates of the cars and the people
+                                        // (OBJECT_COORD_COUNT of pixel_label.h: where the pixel is in the box of its
+                                        // object) after the multiple ids, needs objectOutput, trained on the GPU
         int objectValues() const { return objectOutput ? objectOutputCount(objectIds) : 0; }
         int subSurfaceValues() const { return subSurfaceOutput ? SUB_SURFACE_OUTPUT_COUNT : 0; }
+        int structureValues() const { return structureOutput ? STRUCTURE_OUTPUT_COUNT : 0; }
+        int multiIdValues() const { return multipleIds ? MULTI_ID_OUTPUT_COUNT : 0; }
+        int objectCoordValues() const { return objectCoordinates ? OBJECT_COORD_COUNT : 0; }
         int inputChannels() const { return 3 + geoInputs; }
         // true if the block l sees the tokens of all images of the scene
         bool jointLayer(int l) const { return cameraGroup > 1 && jointEvery > 0 && (l + 1)%jointEvery == 0; }
@@ -265,6 +277,8 @@ private:
 public:
     // sub-surface outputs of the pixel head are after the object outputs
     int subSurfaceOffset() const { return m_objectOffset + m_config.objectValues(); }
+    int structureOffset() const { return subSurfaceOffset() + m_config.subSurfaceValues(); }
+    int multiIdOffset() const { return structureOffset() + m_config.structureValues(); }
 };
 
 #endif // VISION_TRANSFORMER_H

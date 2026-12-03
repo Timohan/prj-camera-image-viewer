@@ -533,4 +533,308 @@ PIXEL_LABEL_FUNCTION float subSurfacePixelLoss(const float *values, const float 
     return loss;
 }
 
+// structure outputs of every pixel (VisionTransformer::Config::structureOutput, after the sub-surface outputs), how the
+// sub-surfaces belong together:
+// - OBJECT_ID_SIZE values of the id of the object of the pixel (every object that is not the ground: cubes, balls,
+//   cylinders, cones, cars and people): the pixels of all faces of the same object of an image have near ids and the
+//   means of different objects are far from each other (the loss of the ids of the training like the object ids of the
+//   joint model, but in one image),
+// - STRUCT_KIND_COUNT logits of the kind of the object of the pixel (SUB_KIND_*: floor, cube, ball, cylinder, cone,
+//   free-form), so the faces of one object can agree on what it is,
+// - EDGE_TYPE_COUNT logits of the edge to the right neighbour and EDGE_TYPE_COUNT of the edge to the lower neighbour
+//   (edgeTypeTarget()): none (the same face), fold (two faces of the same object), contact (two surfaces without a depth
+//   jump, like feet or tires on the floor), front (a depth jump, the pixel is in front) and behind (the neighbour is in
+//   front, or the pixel is sky).
+#define STRUCT_OBJECT_ID        0
+#define STRUCT_KIND             (STRUCT_OBJECT_ID + OBJECT_ID_SIZE)
+#define STRUCT_KIND_COUNT       6
+#define STRUCT_EDGE             (STRUCT_KIND + STRUCT_KIND_COUNT)
+#define EDGE_TYPE_COUNT         5
+#define STRUCTURE_OUTPUT_COUNT  (STRUCT_EDGE + 2*EDGE_TYPE_COUNT)
+#define EDGE_NONE               0
+#define EDGE_FOLD               1
+#define EDGE_CONTACT            2
+#define EDGE_FRONT              3
+#define EDGE_BEHIND             4
+// cross-entropies of the kind and of the edges and the loss of the object ids are multiplied by these
+#define STRUCT_KIND_LOSS_WEIGHT 0.1f
+#define STRUCT_EDGE_LOSS_WEIGHT 0.1f
+#define STRUCT_ID_LOSS_WEIGHT   0.1f
+
+/*!
+ * \brief edgeTypeTarget
+ * \param label, neighbourLabel PixelLabel of the pixel and of its neighbour (PixelIgnore if outside the image)
+ * \param surface, neighbourSurface surface numbers
+ * \param face, neighbourFace faces (subsurface::Part index, SUB_FACE_NONE: none)
+ * \param target, neighbourTarget distance targets (normalized logarithms)
+ * \param jump logarithm of 1 + EDGE_JUMP in the units of the targets
+ * \return EDGE_* of the pair, -1 if it is not learned (the pixel has no distance or the neighbour is not known)
+ */
+PIXEL_LABEL_FUNCTION int edgeTypeTarget(uint8_t label, uint8_t neighbourLabel, int32_t surface, int32_t neighbourSurface,
+                                        uint8_t face, uint8_t neighbourFace, float target, float neighbourTarget, float jump)
+{
+    if (label != PixelDistance || neighbourLabel == PixelIgnore) {
+        return -1;
+    }
+    if (neighbourLabel == PixelSky) {
+        return EDGE_FRONT;
+    }
+    if (surface == neighbourSurface) {
+        return face != neighbourFace && face < SUB_FACES && neighbourFace < SUB_FACES ? EDGE_FOLD : EDGE_NONE;
+    }
+    if (fabsf(target - neighbourTarget) > jump) {
+        return target < neighbourTarget ? EDGE_FRONT : EDGE_BEHIND;
+    }
+    return EDGE_CONTACT;
+}
+
+// SUB_KIND_* of the object of the pixel for the kind output, -1 if the pixel has no sub-surface target
+PIXEL_LABEL_FUNCTION int structureKindTarget(const float *subTarget)
+{
+    return subTarget ? static_cast<int>(subTarget[SUB_TABLE_KIND]) : -1;
+}
+
+// weight*cross-entropy of count logits with the class target (gradient += its derivatives), 0 if target < 0
+PIXEL_LABEL_FUNCTION float classLoss(const float *values, int count, int target, float weight, float *gradient)
+{
+    if (target < 0 || target >= count) {
+        return 0.0f;
+    }
+    float largest = values[0];
+    for (int i=1;i<count;i++) {
+        largest = fmaxf(largest, values[i]);
+    }
+    float sum = 0.0f;
+    for (int i=0;i<count;i++) {
+        sum += expf(values[i] - largest);
+    }
+    for (int i=0;i<count;i++) {
+        gradient[i] += weight*(expf(values[i] - largest)/sum - (i == target ? 1.0f : 0.0f));
+    }
+    return weight*(logf(sum) + largest - values[target]);
+}
+
+/*!
+ * \brief structurePixelLoss
+ * STRUCT_KIND_LOSS_WEIGHT*cross-entropy of the kind and STRUCT_EDGE_LOSS_WEIGHT*cross-entropy of the right and the lower
+ * edge; the object ids have no loss here (the loss of the ids of the training sees all pixels of the image)
+ * \param values STRUCTURE_OUTPUT_COUNT outputs of the pixel
+ * \param kind structureKindTarget(), right, down edgeTypeTarget() of the right and the lower neighbour
+ * \param gradient returns STRUCTURE_OUTPUT_COUNT derivatives of the loss
+ * \return loss
+ */
+PIXEL_LABEL_FUNCTION float structurePixelLoss(const float *values, int kind, int right, int down, float *gradient)
+{
+    for (int i=0;i<STRUCTURE_OUTPUT_COUNT;i++) {
+        gradient[i] = 0.0f;
+    }
+    float loss = classLoss(values + STRUCT_KIND, STRUCT_KIND_COUNT, kind, STRUCT_KIND_LOSS_WEIGHT, gradient + STRUCT_KIND);
+    loss += classLoss(values + STRUCT_EDGE, EDGE_TYPE_COUNT, right, STRUCT_EDGE_LOSS_WEIGHT, gradient + STRUCT_EDGE);
+    loss += classLoss(values + STRUCT_EDGE + EDGE_TYPE_COUNT, EDGE_TYPE_COUNT, down, STRUCT_EDGE_LOSS_WEIGHT,
+                      gradient + STRUCT_EDGE + EDGE_TYPE_COUNT);
+    return loss;
+}
+
+// multiple ids of the edge pixels (VisionTransformer::Config::multipleIds, after the structure outputs, or after the
+// sub-surface outputs without them): a pixel on the edge of its face belongs also to the neighbour faces of the same
+// object it touches (a pixel at the edge of a cube is on two side walls, at a corner on three). MULTI_ID_SLOTS slots of
+// MULTI_ID_VALUES values: a logit that the slot has a neighbour face and the SUB_ID_SIZE values of the sub-surface id of
+// that face (near the ids of its own pixels, SUB_ID of the sub-surface outputs). Slot 0 is the neighbour face of the most
+// neighbour pixels, slot 1 the second one (a corner of three faces). A neighbour face is another face (< SUB_FACES) of
+// the same surface among the 8 pixels around the pixel without a depth jump (edgeFacesTarget()).
+#define MULTI_ID_PRESENT        0
+#define MULTI_ID_ID             1
+#define MULTI_ID_VALUES         (MULTI_ID_ID + SUB_ID_SIZE)
+#define MULTI_ID_SLOTS          2
+#define MULTI_ID_OUTPUT_COUNT   (MULTI_ID_SLOTS*MULTI_ID_VALUES)
+// binary cross-entropy of the presence (the positive pixels have MULTI_ID_POSITIVE_WEIGHT times the weight, edge pixels
+// are rare) and the pull of the id to the mean id of the neighbour face (like the pull of the ids, without the push:
+// the means of the faces are pushed apart by the loss of the sub-surface ids) are multiplied by these
+#define MULTI_ID_PRESENT_WEIGHT 0.1f
+#define MULTI_ID_POSITIVE_WEIGHT 10.0f
+#define MULTI_ID_LOSS_WEIGHT    0.1f
+
+/*!
+ * \brief edgeFacesTarget
+ * the neighbour faces of the pixel x, y of an image for the multiple ids
+ * \param labels, surfaces, faces, targets width x height values of the image (distance targets as logarithms in the
+ *        units of jump)
+ * \param table SUB_TABLE_SIZE x SUB_TABLE_VALUES sub-surface table of the image
+ * \param jump the largest difference of the targets of the pixels of one edge (logarithm of 1 + EDGE_JUMP in their units)
+ * \param neighbourFaces returns MULTI_ID_SLOTS faces, the face of the most neighbour pixels first
+ * \return the count of neighbour faces (0..MULTI_ID_SLOTS), -1 if the pixel learns nothing (no sub-surface target)
+ */
+template<typename Surface>
+PIXEL_LABEL_FUNCTION int edgeFacesTarget(const uint8_t *labels, const Surface *surfaces, const uint8_t *faces,
+                                         const float *targets, const float *table, int width, int height, int x, int y,
+                                         float jump, int *neighbourFaces)
+{
+    const size_t pixel = static_cast<size_t>(y)*static_cast<size_t>(width) + static_cast<size_t>(x);
+    if (!subSurfaceTarget(labels[pixel], static_cast<int32_t>(surfaces[pixel]), faces[pixel], table)
+        || faces[pixel] >= SUB_FACES) {
+        return -1;
+    }
+    int counts[SUB_FACES];
+    for (int f=0;f<SUB_FACES;f++) {
+        counts[f] = 0;
+    }
+    for (int dy=-1;dy<=1;dy++) {
+        for (int dx=-1;dx<=1;dx++) {
+            const int nx = x + dx, ny = y + dy;
+            if ((dx == 0 && dy == 0) || nx < 0 || ny < 0 || nx >= width || ny >= height) {
+                continue;
+            }
+            const size_t n = static_cast<size_t>(ny)*static_cast<size_t>(width) + static_cast<size_t>(nx);
+            if (labels[n] != PixelDistance || surfaces[n] != surfaces[pixel] || faces[n] == faces[pixel]
+                || faces[n] >= SUB_FACES || fabsf(targets[n] - targets[pixel]) > jump
+                || !subSurfaceTarget(labels[n], static_cast<int32_t>(surfaces[n]), faces[n], table)) {
+                continue;
+            }
+            counts[faces[n]]++;
+        }
+    }
+    int found = 0;
+    for (int slot=0;slot<MULTI_ID_SLOTS;slot++) {
+        int best = -1;
+        for (int f=0;f<SUB_FACES;f++) {
+            bool used = false;
+            for (int s=0;s<slot;s++) {
+                used = used || neighbourFaces[s] == f;
+            }
+            if (!used && counts[f] > 0 && (best < 0 || counts[f] > counts[best])) {
+                best = f;
+            }
+        }
+        neighbourFaces[slot] = best;
+        found += best >= 0 ? 1 : 0;
+    }
+    return found;
+}
+
+// MULTI_ID_PRESENT_WEIGHT*binary cross-entropy of the presence logit of a slot (gradient = its derivative), the positive
+// pixels have MULTI_ID_POSITIVE_WEIGHT times the weight
+PIXEL_LABEL_FUNCTION float multiIdPresenceLoss(float logit, bool present, float *gradient)
+{
+    const float weight = MULTI_ID_PRESENT_WEIGHT*(present ? MULTI_ID_POSITIVE_WEIGHT : 1.0f);
+    const float probability = 1.0f/(1.0f + expf(-logit));
+    *gradient = weight*(probability - (present ? 1.0f : 0.0f));
+    // log(1 + exp(-|z|)) + max(z, 0) - z*target, stable for large logits
+    return weight*(logf(1.0f + expf(-fabsf(logit))) + fmaxf(logit, 0.0f) - (present ? logit : 0.0f));
+}
+
+// touch rule of the multiple ids (the user's step 12, ImageTrainer::Settings::touchRule): an edge pixel whose slot names
+// face B must touch a pixel whose own predicted face is B. The own sub-surface ids form a partition of the image whose
+// borders are always thin, so the rule ties the marks to them: a mark 2-3 pixels inside a face has no neighbour of the
+// named face and is pushed away, and a mark that names its own face (an outline) too. A neighbour is of another face if
+// its own id is farther than MULTI_ID_TOUCH_FACE from the own id of the pixel; the slot is supported by it if the slot id
+// is within OBJECT_ID_PULL_MARGIN of its own id (no support from MULTI_ID_TOUCH_FACE on, linear between). The loss of a
+// slot is MULTI_ID_TOUCH_WEIGHT*sigmoid(presence)*(1 - support of the best neighbour): it lowers the presence and pulls
+// the slot id to the id of the nearest neighbour of another face; the own ids get no gradient from it (their loss is
+// the loss of the sub-surface ids).
+#define MULTI_ID_TOUCH_WEIGHT   0.1f
+#define MULTI_ID_TOUCH_FACE     OBJECT_ID_PUSH_MARGIN
+
+/*!
+ * \brief multiIdTouchLoss
+ * \param slot MULTI_ID_VALUES values of the slot (presence logit and id)
+ * \param own SUB_ID_SIZE values of the own sub-surface id of the pixel
+ * \param neighbourIds own sub-surface ids (SUB_ID_SIZE values) of the neighbours, nullptr for a neighbour without an id
+ * \param neighbourCount count of neighbourIds
+ * \param gradient adds the derivatives of the loss by the MULTI_ID_VALUES values of the slot
+ * \return loss
+ */
+PIXEL_LABEL_FUNCTION float multiIdTouchLoss(const float *slot, const float *own, const float *const *neighbourIds,
+                                            int neighbourCount, float *gradient)
+{
+    // the neighbour of another face nearest to the slot id
+    int best = -1;
+    float bestDistance = 0.0f;
+    for (int n=0;n<neighbourCount;n++) {
+        const float *id = neighbourIds[n];
+        if (!id) {
+            continue;
+        }
+        float faceSquared = 0.0f, slotSquared = 0.0f;
+        for (int i=0;i<SUB_ID_SIZE;i++) {
+            faceSquared += (id[i] - own[i])*(id[i] - own[i]);
+            slotSquared += (slot[MULTI_ID_ID + i] - id[i])*(slot[MULTI_ID_ID + i] - id[i]);
+        }
+        if (faceSquared <= MULTI_ID_TOUCH_FACE*MULTI_ID_TOUCH_FACE) {
+            continue;
+        }
+        const float distance = sqrtf(slotSquared);
+        if (best < 0 || distance < bestDistance) {
+            best = n;
+            bestDistance = distance;
+        }
+    }
+    const float span = MULTI_ID_TOUCH_FACE - OBJECT_ID_PULL_MARGIN;
+    const float violation = best < 0 ? 1.0f : fminf(1.0f, fmaxf(0.0f, (bestDistance - OBJECT_ID_PULL_MARGIN)/span));
+    if (violation <= 0.0f) {
+        return 0.0f;
+    }
+    const float probability = 1.0f/(1.0f + expf(-slot[MULTI_ID_PRESENT]));
+    gradient[MULTI_ID_PRESENT] += MULTI_ID_TOUCH_WEIGHT*probability*(1.0f - probability)*violation;
+    if (best >= 0 && violation < 1.0f && bestDistance > 0.0f) {
+        const float *id = neighbourIds[best];
+        for (int i=0;i<SUB_ID_SIZE;i++) {
+            gradient[MULTI_ID_ID + i] += MULTI_ID_TOUCH_WEIGHT*probability*(slot[MULTI_ID_ID + i] - id[i])/(span*bestDistance);
+        }
+    }
+    return MULTI_ID_TOUCH_WEIGHT*probability*violation;
+}
+
+// object coordinates of the cars and the people (step 9, VisionTransformer::Config::objectCoordinates, the last values of
+// the pixel head before the two distances): every pixel of a car or a person learns where it is on its object, the point
+// of the pixel in the box of the object divided by the size of the box (about -0.5..0.5: x to the right of the object, y
+// up, z to its front), like a 3D model of the cars and the people that the network must match to the pixels (an arm in
+// front of the body is still the person, a wheel is at a bottom corner of the car). The box axes are the heading of the
+// object (the box of the object outputs, around the y axis of the camera) and the up of the camera. The target is from
+// the true distance of the pixel along its ray and the true box (objectTarget()).
+#define OBJECT_COORD_COUNT      3
+#define OBJECT_COORD_LOSS_WEIGHT 0.1f
+#define OBJECT_COORD_LIMIT      1.0f    // targets are clamped to -1..1 (a pixel just outside of its box)
+// values of a pixel of the evaluation (CudaVisionTransformer::ImageSubSurfaces::objectCoords): the coordinates, then the
+// OBJECT_OUTPUT_COUNT object values of the pixel (its class and box)
+#define OBJECT_COORD_PIXEL_VALUES   (OBJECT_COORD_COUNT + OBJECT_OUTPUT_COUNT)
+
+/*!
+ * \brief objectCoordinateTarget
+ * \param ray unit ray of the pixel in the camera (x right, y down, z forward)
+ * \param meters true distance of the pixel along the ray
+ * \param target objectTarget() of the pixel (class, center, heading cos/sin, logarithms of the sizes)
+ * \param coordinates returns OBJECT_COORD_COUNT values
+ * \return false if the pixel has no object coordinates (not a car or a person)
+ */
+PIXEL_LABEL_FUNCTION bool objectCoordinateTarget(const float *ray, float meters, const float *target, float *coordinates)
+{
+    if (!target || static_cast<int>(target[0]) < OBJECT_FIRST_BOX_CLASS) {
+        return false;
+    }
+    float offset[3];
+    for (int i=0;i<3;i++) {
+        offset[i] = meters*ray[i] - OBJECT_CENTER_SCALE*target[1 + i];
+    }
+    // front of the object (cos, sin of the heading: the angle from the forward of the camera toward x) and its right
+    const float front[3] = { target[5], 0.0f, target[4] };
+    const float right[3] = { target[4], 0.0f, -target[5] };
+    const float local[3] = { offset[0]*right[0] + offset[2]*right[2], -offset[1], offset[0]*front[0] + offset[2]*front[2] };
+    for (int i=0;i<3;i++) {
+        coordinates[i] = fminf(OBJECT_COORD_LIMIT, fmaxf(-OBJECT_COORD_LIMIT, local[i]/expf(target[6 + i])));
+    }
+    return true;
+}
+
+// OBJECT_COORD_LOSS_WEIGHT*squared error of the object coordinates (gradient = its derivatives), 0 without a target
+PIXEL_LABEL_FUNCTION float objectCoordinateLoss(const float *values, const float *coordinates, float *gradient)
+{
+    float loss = 0.0f;
+    for (int i=0;i<OBJECT_COORD_COUNT;i++) {
+        const float error = coordinates ? values[i] - coordinates[i] : 0.0f;
+        loss += OBJECT_COORD_LOSS_WEIGHT*error*error;
+        gradient[i] = OBJECT_COORD_LOSS_WEIGHT*2.0f*error;
+    }
+    return loss;
+}
+
 #endif // PIXEL_LABEL_H

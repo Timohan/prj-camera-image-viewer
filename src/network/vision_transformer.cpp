@@ -28,8 +28,9 @@
 // version 5 has the refine step size (refineHidden, refineWindow), version 6 has the two distances flag,
 // version 7 has the cameras after the weight tensors, version 8 has the geo inputs (geoInputs),
 // version 9 has the object output flag (objectOutput), version 10 has the joint model (cameraGroup, jointEvery) and the
-// object ids (objectIds), version 11 has the sub-surface output flag (subSurfaceOutput)
-#define MODEL_FILE_VERSION  11
+// object ids (objectIds), version 11 has the sub-surface output flag (subSurfaceOutput), version 12 the structure output,
+// version 13 the multiple ids, version 14 the object coordinates (objectCoordinates)
+#define MODEL_FILE_VERSION  14
 // a model file cannot have more cameras than this
 #define MODEL_MAX_CAMERAS   1000
 
@@ -58,7 +59,9 @@ VisionTransformer::VisionTransformer(const Config &config, unsigned int seed) :
                                              : (config.skyOutput ? 2*m_patchOutputCount : m_patchOutputCount)),
     m_pixelInputCount(config.pixelWindow*config.pixelWindow*3),
     m_pixelOutputCount((config.skyOutput ? 2 : 1) + (config.surfaceOutput ? SURFACE_OUTPUT_COUNT : 0)
-                       + config.objectValues() + config.subSurfaceValues() + (config.twoDistances ? 2 : 0)),
+                       + config.objectValues() + config.subSurfaceValues() + config.structureValues()
+                       + config.multiIdValues() + config.objectCoordValues()
+                       + (config.twoDistances ? 2 : 0)),
     m_refineInputCount(config.refineWindow*config.refineWindow*config.pixelHidden),
     m_pixelWeight(-1), m_pixelBias(-1), m_pixelOutWeight(-1), m_pixelOutBias(-1),
     m_refineWeight(-1), m_refineBias(-1), m_refineOutWeight(-1), m_refineOutBias(-1),
@@ -575,7 +578,8 @@ double VisionTransformer::backward(Workspace *workspace, const float *target, co
                                    const float *normals, const int32_t *surfaces, double *surfaceLoss,
                                    const float *objectTable, double *objectLoss) const
 {
-    if (m_config.cameraGroup > 1 || m_config.objectIds || m_config.subSurfaceOutput) {
+    if (m_config.cameraGroup > 1 || m_config.objectIds || m_config.subSurfaceOutput || m_config.structureOutput
+        || m_config.multipleIds || m_config.objectCoordinates) {
         throw std::logic_error("the joint model, the object ids and the sub-surfaces are trained on the GPU");
     }
     const int patchSize = m_config.patchSize;
@@ -1156,12 +1160,14 @@ const std::vector<VisionTransformer::Camera> &VisionTransformer::getCameras() co
 /*!
  * \brief VisionTransformer::save
  * saves the network to a binary file (native byte order, little-endian on x86):
- * char[4] "VITM", uint32_t version (11), int32_t width, height, patchSize, dimension, heads, layers, mlpDimension,
+ * char[4] "VITM", uint32_t version (14), int32_t width, height, patchSize, dimension, heads, layers, mlpDimension,
  * skyOutput (0 or 1, missing in version 1 files), pixelHidden, pixelWindow (missing in version 1 and 2 files),
  * surfaceOutput (0 or 1, missing in version 1-3 files), refineHidden, refineWindow (missing in version 1-4 files),
  * twoDistances (0 or 1, missing in version 1-5 files), geoInputs (missing in version 1-7 files),
  * objectOutput (0 or 1, missing in version 1-8 files), cameraGroup, jointEvery, objectIds (0 or 1)
- * (missing in version 1-9 files), subSurfaceOutput (0 or 1, missing in version 1-10 files),
+ * (missing in version 1-9 files), subSurfaceOutput (0 or 1, missing in version 1-10 files), structureOutput (0 or 1,
+ * missing in version 1-11 files), multipleIds (0 or 1, missing in version 1-12 files), objectCoordinates (0 or 1,
+ * missing in version 1-13 files),
  * float targetMean, targetScale (distance = exp(output*targetScale + targetMean) meters),
  * uint32_t count of the weight tensors, then for every tensor uint32_t count of the values and the float values,
  * uint32_t count of the cameras (missing in version 1-6 files), then for every camera uint32_t number, width, height,
@@ -1208,6 +1214,9 @@ bool VisionTransformer::save(const std::string &filename, float targetMean, floa
         writeInt32(m_config.jointEvery);
         writeInt32(m_config.objectIds ? 1 : 0);
         writeInt32(m_config.subSurfaceOutput ? 1 : 0);
+        writeInt32(m_config.structureOutput ? 1 : 0);
+        writeInt32(m_config.multipleIds ? 1 : 0);
+        writeInt32(m_config.objectCoordinates ? 1 : 0);
         writeFloat(targetMean);
         writeFloat(targetScale);
         writeUint32(static_cast<uint32_t>(m_parameters.size()));
@@ -1327,6 +1336,24 @@ std::unique_ptr<VisionTransformer> VisionTransformer::load(const std::string &fi
         file.read(reinterpret_cast<char *>(&subSurfaceOutput), sizeof(subSurfaceOutput));
         config.subSurfaceOutput = subSurfaceOutput != 0;
     }
+    // versions 1-11 have no structure output
+    if (version >= 12) {
+        int32_t structureOutput = 0;
+        file.read(reinterpret_cast<char *>(&structureOutput), sizeof(structureOutput));
+        config.structureOutput = structureOutput != 0;
+    }
+    // versions 1-12 have no multiple ids
+    if (version >= 13) {
+        int32_t multipleIds = 0;
+        file.read(reinterpret_cast<char *>(&multipleIds), sizeof(multipleIds));
+        config.multipleIds = multipleIds != 0;
+    }
+    // versions 1-13 have no object coordinates
+    if (version >= 14) {
+        int32_t objectCoordinates = 0;
+        file.read(reinterpret_cast<char *>(&objectCoordinates), sizeof(objectCoordinates));
+        config.objectCoordinates = objectCoordinates != 0;
+    }
     file.read(reinterpret_cast<char *>(targetMean), sizeof(*targetMean));
     file.read(reinterpret_cast<char *>(targetScale), sizeof(*targetScale));
     file.read(reinterpret_cast<char *>(&tensorCount), sizeof(tensorCount));
@@ -1344,7 +1371,9 @@ std::unique_ptr<VisionTransformer> VisionTransformer::load(const std::string &fi
         || (config.geoInputs != 0 && config.geoInputs != GEO_INPUT_COUNT)
         || (config.objectOutput && !config.surfaceOutput)
         || config.cameraGroup < 1 || config.cameraGroup > static_cast<int>(MODEL_MAX_CAMERAS) || config.jointEvery < 1
-        || (config.objectIds && !config.objectOutput) || (config.subSurfaceOutput && !config.objectOutput)) {
+        || (config.objectIds && !config.objectOutput) || (config.subSurfaceOutput && !config.objectOutput)
+        || (config.structureOutput && !config.subSurfaceOutput) || (config.multipleIds && !config.subSurfaceOutput)
+        || (config.objectCoordinates && !config.objectOutput)) {
         TG_ERROR_LOG(filename, "has an invalid network size");
         return nullptr;
     }
