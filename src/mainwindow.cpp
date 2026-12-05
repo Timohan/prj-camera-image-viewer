@@ -5,7 +5,7 @@
 #define LABEL_HEIGHT                36
 #define LABEL_FONT_SIZE             20
 #define PIXEL_LABEL_WIDTH           500
-#define DISTANCES_LABEL_WIDTH       260
+#define DISTANCES_LABEL_WIDTH       340
 #define FILL_LABEL_WIDTH            220
 #define OBJECTS_LABEL_WIDTH         280
 #define OBJECT_LABEL_WIDTH          1880
@@ -55,6 +55,11 @@ MainWindow::MainWindow(int width, int height, std::unique_ptr<ViewerScene> viewe
         m_viewerScene->toggleDistances();
         updateDistancesText();
         // the picked point is picked again on the mesh of the new distances
+        requestRender();
+    };
+    m_viewKeyListener.onToggleShapedObjects = [this]() {
+        m_viewerScene->toggleShapedObjects();
+        updateDistancesText();
         requestRender();
     };
     m_viewKeyListener.onToggleFillGaps = [this]() {
@@ -120,7 +125,8 @@ void MainWindow::customRender()
 
 void MainWindow::updateDistancesText()
 {
-    m_distancesText.setText(m_viewerScene->getCorrectDistances() ? "Correct distances" : "Predicted distances");
+    m_distancesText.setText(m_viewerScene->getCorrectDistances() ? "Correct distances"
+                            : m_viewerScene->getShapedObjects() ? "Predicted, objects by shape" : "Predicted distances");
 }
 
 void MainWindow::updateObjectsText()

@@ -24,6 +24,7 @@
 
 ViewerScene::ViewerScene() :
     m_correctDistances(false),
+    m_shapedObjects(true),
     m_fillGaps(false),
     m_objectsMode(CameraImage::ObjectsOff),
     m_objectIds(false),
@@ -125,7 +126,7 @@ bool ViewerScene::load(const std::string &imageDirectory, const std::string &sce
             return false;
         }
         m_listCameraImage[i]->setPrediction(predictions[i].distances, predictions[i].sky, predictions[i].connections,
-                                            predictions[i].objects);
+                                            predictions[i].objects, predictions[i].shapedDistances);
     }
     m_objectIds = model.hasObjectIds();
     if (m_objectIds) {
@@ -233,14 +234,14 @@ void ViewerScene::render(float width, float height)
         glStencilOp(GL_KEEP, GL_KEEP, GL_REPLACE);
     }
     for (const auto &image : m_listCameraImage) {
-        image->render(m_correctDistances, false, m_objectsMode);
+        image->render(m_correctDistances, false, m_objectsMode, m_shapedObjects);
     }
     if (m_fillGaps) {
         // fill meshes only on the pixels that no mesh has drawn (black areas), so they never hide a real surface
         glStencilFunc(GL_EQUAL, 0, 0xFF);
         glStencilOp(GL_KEEP, GL_KEEP, GL_KEEP);
         for (const auto &image : m_listCameraImage) {
-            image->render(m_correctDistances, true, m_objectsMode);
+            image->render(m_correctDistances, true, m_objectsMode, m_shapedObjects);
         }
         glDisable(GL_STENCIL_TEST);
     }
@@ -273,7 +274,7 @@ void ViewerScene::renderPick(const Matrix4x4 &projection, const Matrix4x4 &view,
         const cv::Mat &image = m_listCameraImage[i]->getImage();
         glUniform2f(glGetUniformLocation(program, "imageSize"), static_cast<float>(image.cols), static_cast<float>(image.rows));
         glUniform1f(glGetUniformLocation(program, "imageIndex"), static_cast<float>(i));
-        m_listCameraImage[i]->render(m_correctDistances);
+        m_listCameraImage[i]->render(m_correctDistances, false, CameraImage::ObjectsOff, m_shapedObjects);
     }
     glDisable(GL_DEPTH_TEST);
     // opengl rows start from the bottom
@@ -703,6 +704,33 @@ void ViewerScene::toggleDistances()
     if (m_pickDone) {
         pick(static_cast<float>(m_pickedWindowX), static_cast<float>(m_pickedWindowY));
     }
+}
+
+/*!
+ * \brief ViewerScene::toggleShapedObjects
+ * changes the cars and the people of the predicted distances between their shape and their predicted distances
+ */
+void ViewerScene::toggleShapedObjects()
+{
+    if (!hasShapedObjects()) {
+        TG_DEBUG_LOG("The model has no object coordinates, the objects cannot be reshaped");
+        return;
+    }
+    m_shapedObjects = !m_shapedObjects;
+    TG_DEBUG_LOG(m_shapedObjects ? "Cars and people by their shape" : "Cars and people by their predicted distances");
+    if (m_pickDone) {
+        pick(static_cast<float>(m_pickedWindowX), static_cast<float>(m_pickedWindowY));
+    }
+}
+
+bool ViewerScene::getShapedObjects() const
+{
+    return m_shapedObjects && hasShapedObjects();
+}
+
+bool ViewerScene::hasShapedObjects() const
+{
+    return !m_listCameraImage.empty() && m_listCameraImage[0]->hasShapedDistances();
 }
 
 /*!

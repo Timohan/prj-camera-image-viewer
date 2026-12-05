@@ -50,7 +50,7 @@ static_assert(DATA_CAMERA_INFO_VALUES == VisionTransformer::CAMERA_VALUE_COUNT, 
 #define VERTEX_VALUES               5
 
 // first class of the people (man, woman, child) like in the learner (object_errors.h)
-#define OBJECT_FIRST_PERSON_CLASS   5
+#define OBJECT_FIRST_PERSON_CLASS   CameraImage::FIRST_PERSON_CLASS
 // classes of the model (pixel_label.h), the class of the data file is one larger (0 is the sky there)
 static const char *const OBJECT_NAMES[OBJECT_CLASS_COUNT] = { "ground", "other object", "sedan", "SUV", "sports car",
                                                               "man", "woman", "child" };
@@ -103,6 +103,8 @@ CameraImage::~CameraImage()
     deleteMesh(&m_predictedMesh);
     deleteMesh(&m_correctFillMesh);
     deleteMesh(&m_predictedFillMesh);
+    deleteMesh(&m_shapedMesh);
+    deleteMesh(&m_shapedFillMesh);
     for (GLuint texture : { m_texture, m_correctObjectTexture, m_predictedObjectTexture, m_correctIdTexture,
                             m_predictedIdTexture, m_subSurfaceTexture }) {
         if (texture) {
@@ -345,12 +347,19 @@ void CameraImage::setCamera(const VisionTransformer::Camera &camera)
  * \param objects object of every pixel, empty if the model has no object output
  */
 void CameraImage::setPrediction(const std::vector<double> &distances, const std::vector<uint8_t> &sky,
-                                const std::vector<uint8_t> &connections, const std::vector<ObjectPixel> &objects)
+                                const std::vector<uint8_t> &connections, const std::vector<ObjectPixel> &objects,
+                                const std::vector<double> &shapedDistances)
 {
     m_predictedDistances = distances;
     m_predictedSky = sky;
     m_predictedConnections = connections;
     m_predictedObjects = objects;
+    m_shapedDistances = shapedDistances;
+}
+
+bool CameraImage::hasShapedDistances() const
+{
+    return !m_shapedDistances.empty();
 }
 
 /*!
@@ -589,6 +598,10 @@ int CameraImage::createMeshes(GLint vertexAttribute, GLint textureCoordinateAttr
             return 1;
         }
     }
+    if (hasShapedDistances() && createMesh(m_shapedDistances, m_predictedSky, m_predictedConnections, vertexAttribute,
+                                           textureCoordinateAttribute, &m_shapedMesh, &m_shapedFillMesh) != 0) {
+        return 1;
+    }
     return createMesh(m_predictedDistances, m_predictedSky, m_predictedConnections, vertexAttribute, textureCoordinateAttribute,
                       &m_predictedMesh, &m_predictedFillMesh);
 }
@@ -716,10 +729,11 @@ void CameraImage::uploadMesh(const std::vector<float> &vertices, GLint vertexAtt
  * \param objectsMode the image tinted by the classes or the ids of the objects (the correct ones with the correct
  * distances), the image itself if those objects are not known
  */
-void CameraImage::render(bool correctDistances, bool fillMesh, ObjectsMode objectsMode) const
+void CameraImage::render(bool correctDistances, bool fillMesh, ObjectsMode objectsMode, bool shaped) const
 {
-    const Mesh &mesh = fillMesh ? (correctDistances ? m_correctFillMesh : m_predictedFillMesh)
-                                : (correctDistances ? m_correctMesh : m_predictedMesh);
+    const bool useShaped = shaped && !correctDistances && hasShapedDistances();
+    const Mesh &mesh = fillMesh ? (correctDistances ? m_correctFillMesh : useShaped ? m_shapedFillMesh : m_predictedFillMesh)
+                                : (correctDistances ? m_correctMesh : useShaped ? m_shapedMesh : m_predictedMesh);
     GLuint texture = m_texture;
     if (objectsMode == ObjectsClasses) {
         texture = correctDistances ? m_correctObjectTexture : m_predictedObjectTexture;

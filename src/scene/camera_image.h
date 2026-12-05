@@ -58,6 +58,7 @@ public:
         ObjectsSubSurfaces
     };
     static const uint8_t NO_OBJECT = 255;
+    static const uint8_t FIRST_PERSON_CLASS = 5;    // classes of the model from the man are people
 
     CameraImage();
     ~CameraImage();
@@ -68,12 +69,16 @@ public:
     bool hasCorrectDistances() const;
     bool hasCorrectObjects() const;
     bool hasPredictedObjects() const;
+    // shapedDistances: the predicted distances with the cars and the cars and the people reshaped (DistanceModel::Prediction), empty: none
     void setPrediction(const std::vector<double> &distances, const std::vector<uint8_t> &sky,
-                       const std::vector<uint8_t> &connections, const std::vector<ObjectPixel> &objects);
+                       const std::vector<uint8_t> &connections, const std::vector<ObjectPixel> &objects,
+                       const std::vector<double> &shapedDistances = {});
+    bool hasShapedDistances() const;
     int createMeshes(GLint vertexAttribute, GLint textureCoordinateAttribute);
     // objectsMode: the image is tinted by the classes or the ids of the objects (correct or predicted ones like the
-    // distances)
-    void render(bool correctDistances, bool fillMesh = false, ObjectsMode objectsMode = ObjectsOff) const;
+    // distances), shaped: the predicted distances with the cars and the people reshaped if they are known
+    void render(bool correctDistances, bool fillMesh = false, ObjectsMode objectsMode = ObjectsOff,
+                bool shaped = false) const;
     std::string getDistanceText(int x, int y, bool correctDistances, const VECTOR3 &point) const;
     std::string getObjectText(int x, int y, bool correctObjects) const;
     // object of the pixel for the object ids: the surface number of the data file (correct) or the predicted object
@@ -149,6 +154,9 @@ private:
     Mesh m_predictedMesh;
     Mesh m_correctFillMesh;
     Mesh m_predictedFillMesh;
+    std::vector<double> m_shapedDistances;  // mm, empty if the model has no object coordinates
+    Mesh m_shapedMesh;
+    Mesh m_shapedFillMesh;
 
     bool readData(const std::string &filename);
     void setCamera(const VisionTransformer::Camera &camera);

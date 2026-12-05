@@ -98,6 +98,16 @@ Keys:
 - 0 moves to the middle of the cameras, 1-6 to the place of the camera
 - t changes between the distances predicted by the model and the correct distances of the .dat files (only if the
   .dat files are there), the label at the top left corner shows which ones are shown
+- p changes the cars and the people of the predicted distances between their shape and their predicted distances
+  (only with a model that has the object coordinates, --objectCoordinates of the learner; the shape is on at the
+  start): the connected pixels of one predicted car or person get one box (the medians of the boxes of the pixels)
+  and every pixel is put where its predicted object coordinates are in that box, so the object is drawn by the shape
+  that the model sees instead of the noise of the distances of the pixels. A person is placed by the median of its
+  predicted distances; a car by the median of its pixels within 2 pixels, because the coordinates of the cars are
+  less exact (0.34 m against 0.10 m), so the distances keep the larger form. Step 9 model, 16 test scenes, the error
+  from the true distances and the change of the error between neighbour pixels (mm), predicted -> by shape:
+  child 573 -> 512 and 325 -> 243, man 434 -> 390 and 238 -> 151, woman 341 -> 293 and 223 -> 160,
+  SUV 340 -> 312 and 154 -> 115, sedan 411 -> 377 and 182 -> 143, sports car 216 -> 206 and 99 -> 92.
 - f fills the black areas (places that no camera sees, behind the edges of the objects) with the background behind
   the edge, or shows them black, the label at the top left corner shows if it is on or off (default)
 - left click on a point shows the point (window pixels from the top left corner) and the distance of the clicked point

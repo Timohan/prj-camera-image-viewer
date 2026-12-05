@@ -13,6 +13,12 @@
 #define MM_PER_METER        1000.0
 // colors 0..1 are moved to -0.5..0.5 like in the training of prj-camera-image-learner (ImageSamples)
 #define COLOR_OFFSET        0.5f
+#define SHAPE_MIN_PIXELS    20      // smaller objects keep their predicted distances
+// the difference of the predicted distances and the shape is smoothed within this many pixels (the median), 0: one
+// median of the whole object; the best of 0, 1, 2, 4 and 8 in 16 step 9 test scenes: the coordinates of the cars are
+// less exact (0.34 m against 0.10 m of the people), so their distances give the form beyond 2 pixels
+#define SHAPE_CAR_RADIUS    2
+#define SHAPE_PERSON_RADIUS 0
 
 DistanceModel::DistanceModel() :
     m_targetMean(0.0f),
@@ -238,6 +244,9 @@ std::vector<DistanceModel::Prediction> DistanceModel::predict(const std::vector<
                 }
             }
         }
+        if (!objectCoordOutput.empty()) {
+            shapeObjects(image.cols, image.rows, objectCoordOutput.data(), &prediction);
+        }
     };
     auto runThreads = [&](const std::function<void(size_t)> &function) {
         std::vector<std::thread> threads;
@@ -283,4 +292,135 @@ std::vector<DistanceModel::Prediction> DistanceModel::predict(const std::vector<
         buffer = Buffers();
     });
     return result;
+}
+
+/*!
+ * \brief DistanceModel::shapeObjects
+ * see distance_model.h
+ * \param width, height size of the image (the network input is padded to the right and the bottom)
+ */
+void DistanceModel::shapeObjects(int width, int height, const float *coords, Prediction *prediction) const
+{
+    const VisionTransformer::Config &config = m_network->getConfig();
+    const size_t pixels = static_cast<size_t>(width)*static_cast<size_t>(height);
+    const std::vector<CameraImage::ObjectPixel> &objects = prediction->objects;
+    const std::vector<uint8_t> &connections = prediction->connections;
+    prediction->shapedDistances = prediction->distances;
+    auto isBox = [&](size_t i) {
+        return objects[i].objectClass >= OBJECT_FIRST_BOX_CLASS && objects[i].objectClass < OBJECT_CLASS_COUNT;
+    };
+    // the neighbours of the same object: the same class and on the same surface (the predicted edges)
+    auto joined = [&](size_t a, size_t b, bool right) {
+        if (!isBox(b) || objects[a].objectClass != objects[b].objectClass) {
+            return false;
+        }
+        return connections.empty() || (connections[a] & (right ? CameraImage::ConnectedRight : CameraImage::ConnectedDown));
+    };
+    std::vector<double> shaped(pixels, 0.0);
+    std::vector<int> group(pixels, -1);
+    std::vector<size_t> stack, members;
+    int groups = 0;
+    for (size_t start=0;start<pixels;start++) {
+        if (group[start] >= 0 || !isBox(start)) {
+            continue;
+        }
+        members.clear();
+        stack.assign(1, start);
+        group[start] = groups;
+        while (!stack.empty()) {
+            const size_t i = stack.back();
+            stack.pop_back();
+            members.push_back(i);
+            const size_t x = i%static_cast<size_t>(width), y = i/static_cast<size_t>(width);
+            auto visit = [&](size_t j) {
+                if (group[j] < 0) {
+                    group[j] = groups;
+                    stack.push_back(j);
+                }
+            };
+            if (x + 1 < static_cast<size_t>(width) && joined(i, i + 1, true)) visit(i + 1);
+            if (x > 0 && joined(i - 1, i, true) && objects[i - 1].objectClass == objects[i].objectClass) visit(i - 1);
+            if (y + 1 < static_cast<size_t>(height) && joined(i, i + static_cast<size_t>(width), false)) visit(i + static_cast<size_t>(width));
+            if (y > 0 && joined(i - static_cast<size_t>(width), i, false)) visit(i - static_cast<size_t>(width));
+        }
+        groups++;
+        if (members.size() < SHAPE_MIN_PIXELS) {
+            continue;
+        }
+        // one box of the object: the medians of the centers and the log sizes, the mean heading
+        float center[3], size[3];
+        std::vector<float> values(members.size());
+        for (int k=0;k<3;k++) {
+            for (size_t m=0;m<members.size();m++) {
+                values[m] = objects[members[m]].center[k];
+            }
+            std::nth_element(values.begin(), values.begin() + static_cast<long>(values.size()/2), values.end());
+            center[k] = values[values.size()/2];
+            for (size_t m=0;m<members.size();m++) {
+                values[m] = std::log(std::max(1e-3f, objects[members[m]].size[k]));
+            }
+            std::nth_element(values.begin(), values.begin() + static_cast<long>(values.size()/2), values.end());
+            size[k] = std::exp(values[values.size()/2]);
+        }
+        double c = 0.0, s = 0.0;
+        for (size_t i : members) {
+            c += objects[i].heading[0];
+            s += objects[i].heading[1];
+        }
+        const double length = std::hypot(c, s);
+        c = length > 0.0 ? c/length : 1.0;
+        s = length > 0.0 ? s/length : 0.0;
+        // front and right of the object like objectCenterByCoordinates(), the y of the coordinates is up
+        const double front[3] = { s, 0.0, c }, right[3] = { c, 0.0, -s };
+        for (size_t i : members) {
+            const size_t source = (i/static_cast<size_t>(width))*static_cast<size_t>(config.width) + i%static_cast<size_t>(width);
+            const float *coord = coords + source*OBJECT_COORD_COUNT;
+            const float *ray = m_coordRays.data() + source*3;
+            const double local[3] = { coord[0]*size[0], coord[1]*size[1], coord[2]*size[2] };
+            double along = 0.0;
+            for (int k=0;k<3;k++) {
+                const double point = center[k] + local[0]*right[k] + local[2]*front[k] - (k == 1 ? local[1] : 0.0);
+                along += point*ray[k];
+            }
+            shaped[i] = along*MM_PER_METER;
+        }
+        // the shape is placed by the predicted distances: the difference of the predicted distance and the shape of
+        // every pixel is smoothed (the median of the pixels of the object within shapeRadius), so the shape keeps
+        // the fine form and the distances the larger form (0: one median of the whole object)
+        const int radius = objects[members[0]].objectClass >= CameraImage::FIRST_PERSON_CLASS ? SHAPE_PERSON_RADIUS
+                                                                                                : SHAPE_CAR_RADIUS;
+        std::vector<double> offsets;
+        offsets.reserve(members.size());
+        if (radius <= 0) {
+            for (size_t i : members) {
+                offsets.push_back(prediction->distances[i] - shaped[i]);
+            }
+            std::nth_element(offsets.begin(), offsets.begin() + static_cast<long>(offsets.size()/2), offsets.end());
+            const double offset = offsets[offsets.size()/2];
+            for (size_t i : members) {
+                if (shaped[i] + offset > 0.0) {
+                    prediction->shapedDistances[i] = shaped[i] + offset;
+                }
+            }
+            continue;
+        }
+        const int g = groups - 1;
+        for (size_t i : members) {
+            const int x0 = static_cast<int>(i%static_cast<size_t>(width)), y0 = static_cast<int>(i/static_cast<size_t>(width));
+            offsets.clear();
+            for (int y=std::max(0, y0 - radius);y<=std::min(height - 1, y0 + radius);y++) {
+                for (int x=std::max(0, x0 - radius);x<=std::min(width - 1, x0 + radius);x++) {
+                    const size_t j = static_cast<size_t>(y)*static_cast<size_t>(width) + static_cast<size_t>(x);
+                    if (group[j] == g) {
+                        offsets.push_back(prediction->distances[j] - shaped[j]);
+                    }
+                }
+            }
+            std::nth_element(offsets.begin(), offsets.begin() + static_cast<long>(offsets.size()/2), offsets.end());
+            const double offset = offsets[offsets.size()/2];
+            if (shaped[i] + offset > 0.0) {
+                prediction->shapedDistances[i] = shaped[i] + offset;
+            }
+        }
+    }
 }

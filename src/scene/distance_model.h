@@ -32,6 +32,9 @@ public:
         std::vector<uint8_t> sky;
         std::vector<uint8_t> connections;
         std::vector<CameraImage::ObjectPixel> objects;
+        // the distances (mm) with the cars and the people reshaped by the object coordinates (shapeObjects()), empty
+        // if the model has no object coordinates
+        std::vector<double> shapedDistances;
     };
     bool hasObjectOutput() const;
     bool hasObjectIds() const;
@@ -39,6 +42,14 @@ public:
     std::vector<Prediction> predict(const std::vector<const cv::Mat *> &images) const;
 
 private:
+    // shapedDistances of a prediction: the pixels of every car and person (connected pixels of the same predicted box
+    // class, at least SHAPE_MIN_PIXELS) get one box, the median of the boxes of its pixels (the centers by the
+    // coordinates, the sizes, the mean heading), and every pixel is put where its object coordinates are in that box
+    // (the distance along its ray of that point), placed by the predicted distances (a person by the median of all of
+    // its pixels, a car by the median of the pixels within SHAPE_CAR_RADIUS, its coordinates are less exact), so the
+    // object is drawn by the shape the model sees, not by the noise of the distances of its pixels; coords: OBJECT_COORD_COUNT values of every pixel of the network input
+    void shapeObjects(int width, int height, const float *coords, Prediction *prediction) const;
+
     std::unique_ptr<VisionTransformer> m_network;
     float m_targetMean;     // distance in meters = exp(output*m_targetScale + m_targetMean)
     float m_targetScale;

@@ -43,6 +43,10 @@ public:
     void toggleDistances();
     bool getCorrectDistances() const;
     bool hasCorrectDistances() const;
+    // the cars and the people of the predicted distances by their shape (DistanceModel::shapeObjects()) or by their distances
+    void toggleShapedObjects();
+    bool getShapedObjects() const;
+    bool hasShapedObjects() const;
     void toggleFillGaps();
     bool getFillGaps() const;
     void toggleObjects();
@@ -60,6 +64,7 @@ private:
     ViewerShader m_shader;
     std::vector<std::unique_ptr<CameraImage>> m_listCameraImage;
     bool m_correctDistances;    // true: correct distances, false: predicted distances
+    bool m_shapedObjects;        // the predicted distances with the cars and the cars and the people reshaped (if the model has the coordinates)
     bool m_fillGaps;            // black areas are filled with the fill meshes
     CameraImage::ObjectsMode m_objectsMode;  // images are tinted by the classes or the ids of the objects
     // predicted object of the ids (clusterObjects()): the cameras that see it (bit 0 is camera 1), its pixels, the
