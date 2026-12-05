@@ -10,6 +10,7 @@
 #include <thread>
 #include "global_log.h"
 #include "pixel_label.h"
+#include "stereo/stereo_matcher.h"
 
 // Adam optimizer constants (Kingma & Ba 2014)
 #define ADAM_BETA1          0.9f
@@ -187,9 +188,12 @@ const float *VisionTransformer::value(int parameter) const
  * Config::objectValues() object values (pixel_label.h)
  * \param subSurfaceOutput if not nullptr and the network has the sub-surface output, returns height x width x
  * SUB_SURFACE_OUTPUT_COUNT sub-surface values (pixel_label.h)
+ * \param objectCoordOutput if not nullptr and the network has the object coordinates, returns height x width x
+ * OBJECT_COORD_COUNT object coordinates (pixel_label.h, objectCenterByCoordinates())
  */
 void VisionTransformer::forward(Workspace *workspace, const float *image, float *output, float *skyOutput,
-                                float *surfaceOutput, float *objectOutput, float *subSurfaceOutput) const
+                                float *surfaceOutput, float *objectOutput, float *subSurfaceOutput,
+                                float *objectCoordOutput) const
 {
     if (m_config.cameraGroup > 1) {
         throw std::logic_error("the joint model predicts the images of a scene together (forwardGroup())");
@@ -200,7 +204,7 @@ void VisionTransformer::forward(Workspace *workspace, const float *image, float 
         attentionForward(&workspace->m_layers[static_cast<size_t>(l)]);
         blockEndForward(workspace, l);
     }
-    headForward(workspace, image, output, skyOutput, surfaceOutput, objectOutput, subSurfaceOutput);
+    headForward(workspace, image, output, skyOutput, surfaceOutput, objectOutput, subSurfaceOutput, objectCoordOutput);
 }
 
 /*!
@@ -352,7 +356,8 @@ void VisionTransformer::blockEndForward(Workspace *workspace, int l) const
  * final layer norm, head (and pixel head, refine step) and the outputs of the pixels like forward()
  */
 void VisionTransformer::headForward(Workspace *workspace, const float *image, float *output, float *skyOutput,
-                                    float *surfaceOutput, float *objectOutput, float *subSurfaceOutput) const
+                                    float *surfaceOutput, float *objectOutput, float *subSurfaceOutput,
+                                    float *objectCoordOutput) const
 {
     const int patchSize = m_config.patchSize;
     const int columns = m_config.width/patchSize;
@@ -366,6 +371,7 @@ void VisionTransformer::headForward(Workspace *workspace, const float *image, fl
     const bool surface = m_config.surfaceOutput && surfaceOutput;
     const bool object = m_config.objectOutput && objectOutput;
     const bool subSurface = m_config.subSurfaceOutput && subSurfaceOutput;
+    const bool objectCoords = m_config.objectCoordinates && objectCoordOutput;
     if (m_config.pixelHidden > 0) {
         // pixel head: hidden = token part + linear(colors around the pixel), output = linear(gelu(hidden))
         const int rows = count*m_patchOutputCount;
@@ -417,6 +423,9 @@ void VisionTransformer::headForward(Workspace *workspace, const float *image, fl
             if (subSurface) {
                 std::copy_n(values + subSurfaceOffset(), SUB_SURFACE_OUTPUT_COUNT,
                             subSurfaceOutput + pixel*SUB_SURFACE_OUTPUT_COUNT);
+            }
+            if (objectCoords) {
+                std::copy_n(values + objectCoordOffset(), OBJECT_COORD_COUNT, objectCoordOutput + pixel*OBJECT_COORD_COUNT);
             }
         }
     }
@@ -1155,6 +1164,55 @@ void VisionTransformer::setCameras(const std::vector<Camera> &cameras)
 const std::vector<VisionTransformer::Camera> &VisionTransformer::getCameras() const
 {
     return m_cameras;
+}
+
+/*!
+ * \brief VisionTransformer::objectCoordinateRays
+ * see vision_transformer.h, the rays of StereoMatcher (the world rays of the lens) turned into the camera
+ */
+bool VisionTransformer::objectCoordinateRays(std::vector<float> *rays) const
+{
+    StereoMatcher matcher;
+    if (m_cameras.empty() || !matcher.setCameras(m_cameras)) {
+        TG_ERROR_LOG("The object coordinates need the cameras of the model");
+        return false;
+    }
+    const int width = m_config.width, height = m_config.height;
+    rays->assign(static_cast<size_t>(width)*static_cast<size_t>(height)*3, 0.0f);
+    int cameraWidth = 0, cameraHeight = 0;
+    for (size_t c=0;c<matcher.getCameraCount();c++) {
+        const stereo::Camera &camera = matcher.getCamera(c);
+        if (camera.width > width || camera.height > height ||
+            (c > 0 && (camera.width != cameraWidth || camera.height != cameraHeight))) {
+            TG_ERROR_LOG("Camera", m_cameras[c].number, "has the size", camera.width, "x", camera.height, ", the network",
+                         width, "x", height);
+            return false;
+        }
+        cameraWidth = camera.width;
+        cameraHeight = camera.height;
+        // right and forward of the matcher are unit vectors, the true up is forward x right (left-handed world)
+        const stereo::Vector &r = camera.right, &f = camera.forward;
+        const double up[3] = { f.y*r.z - f.z*r.y, f.z*r.x - f.x*r.z, f.x*r.y - f.y*r.x };
+        for (size_t p=0;p<static_cast<size_t>(cameraWidth)*static_cast<size_t>(cameraHeight);p++) {
+            const stereo::Vector &ray = camera.rays[p];
+            const float value[3] = { static_cast<float>(ray.x*r.x + ray.y*r.y + ray.z*r.z),
+                                     static_cast<float>(-(ray.x*up[0] + ray.y*up[1] + ray.z*up[2])),
+                                     static_cast<float>(ray.x*f.x + ray.y*f.y + ray.z*f.z) };
+            // the padded image has the camera pixels at the top left
+            const size_t i = (p/static_cast<size_t>(cameraWidth))*static_cast<size_t>(width) + p%static_cast<size_t>(cameraWidth);
+            if (c == 0) {
+                std::copy(value, value + 3, rays->begin() + static_cast<std::ptrdiff_t>(i*3));
+            } else {
+                for (int k=0;k<3;k++) {
+                    if (std::fabs((*rays)[i*3 + static_cast<size_t>(k)] - value[k]) > 1e-4f) {
+                        TG_ERROR_LOG("Camera", m_cameras[c].number, "has another lens than camera", m_cameras[0].number);
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+    return true;
 }
 
 /*!

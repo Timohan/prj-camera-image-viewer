@@ -825,6 +825,36 @@ PIXEL_LABEL_FUNCTION bool objectCoordinateTarget(const float *ray, float meters,
     return true;
 }
 
+/*!
+ * \brief objectCenterByCoordinates
+ * the center of the box of a car or a person from one pixel, the inverse of objectCoordinateTarget(): the point of the
+ * pixel (meters along its ray) minus its object coordinates in the predicted box (the heading and the sizes of the
+ * object outputs of the pixel)
+ * \param ray unit ray of the pixel in the camera (x right, y down, z forward)
+ * \param meters predicted distance of the pixel along the ray
+ * \param coordinates OBJECT_COORD_COUNT predicted object coordinates of the pixel
+ * \param values object outputs of the pixel (OBJECT_HEADING and OBJECT_SIZE are used)
+ * \param center returns the center of the box in the camera (x right, y down, z forward), m
+ */
+PIXEL_LABEL_FUNCTION void objectCenterByCoordinates(const float *ray, float meters, const float *coordinates,
+                                                    const float *values, float *center)
+{
+    float c = values[OBJECT_HEADING], s = values[OBJECT_HEADING + 1];
+    const float length = sqrtf(c*c + s*s);
+    c = length > 0.0f ? c/length : 1.0f;
+    s = length > 0.0f ? s/length : 0.0f;
+    // front and right of the object like objectCoordinateTarget(), the y of the coordinates is up, of the camera down
+    const float front[3] = { s, 0.0f, c };
+    const float right[3] = { c, 0.0f, -s };
+    float local[3];
+    for (int i=0;i<3;i++) {
+        local[i] = coordinates[i]*expf(values[OBJECT_SIZE + i]);
+    }
+    for (int i=0;i<3;i++) {
+        center[i] = meters*ray[i] - local[0]*right[i] - local[2]*front[i] + (i == 1 ? local[1] : 0.0f);
+    }
+}
+
 // OBJECT_COORD_LOSS_WEIGHT*squared error of the object coordinates (gradient = its derivatives), 0 without a target
 PIXEL_LABEL_FUNCTION float objectCoordinateLoss(const float *values, const float *coordinates, float *gradient)
 {

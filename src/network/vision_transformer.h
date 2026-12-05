@@ -186,7 +186,8 @@ public:
     int getParameterTensorCount() const;
     std::vector<float> &getParameter(int parameter);
     void forward(Workspace *workspace, const float *image, float *output, float *skyOutput = nullptr,
-                 float *surfaceOutput = nullptr, float *objectOutput = nullptr, float *subSurfaceOutput = nullptr) const;
+                 float *surfaceOutput = nullptr, float *objectOutput = nullptr, float *subSurfaceOutput = nullptr,
+                 float *objectCoordOutput = nullptr) const;
     // outputs of the images of one scene (forwardGroup()), every pointer can be nullptr, the lists can be empty
     struct GroupOutputs {
         std::vector<float *> output;
@@ -208,6 +209,10 @@ public:
     float getEdgeJump() const;
     void setCameras(const std::vector<Camera> &cameras);
     const std::vector<Camera> &getCameras() const;
+    // the unit ray of every pixel of the network input (height x width x 3, x right, y down, z forward, 0 for the
+    // padding) for the object coordinates, the same for all cameras of the model (getCameras()), false (the reason is
+    // logged) if there are no cameras, a camera is larger than the network or the lenses or sizes are not the same
+    bool objectCoordinateRays(std::vector<float> *rays) const;
     bool save(const std::string &filename, float targetMean, float targetScale) const;
     static std::unique_ptr<VisionTransformer> load(const std::string &filename, float *targetMean, float *targetScale);
 
@@ -263,7 +268,7 @@ private:
     void blockStartForward(Workspace *workspace, int l) const;
     void blockEndForward(Workspace *workspace, int l) const;
     void headForward(Workspace *workspace, const float *image, float *output, float *skyOutput, float *surfaceOutput,
-                     float *objectOutput, float *subSurfaceOutput) const;
+                     float *objectOutput, float *subSurfaceOutput, float *objectCoordOutput = nullptr) const;
     void attentionBackward(const Workspace::Layer &layer, const float *attentionGradient, float *qkvGradient,
                            float *rowBuffer) const;
     void pixelWindows(const float *image, float *pixelInputs) const;
@@ -279,6 +284,7 @@ public:
     int subSurfaceOffset() const { return m_objectOffset + m_config.objectValues(); }
     int structureOffset() const { return subSurfaceOffset() + m_config.subSurfaceValues(); }
     int multiIdOffset() const { return structureOffset() + m_config.structureValues(); }
+    int objectCoordOffset() const { return multiIdOffset() + m_config.multiIdValues(); }
 };
 
 #endif // VISION_TRANSFORMER_H

@@ -157,6 +157,13 @@ struct PartFit {
     double span = 0.0;                          // degrees
 };
 PartFit fitPart(int type, const std::vector<size_t> &pixels, const double *points, const double *axis, const double *center);
+// side wall of predicted points by the predicted normals of its pixels (normals: normalStride values of every pixel, the
+// normal first, it need not be a unit vector): the plane through the median offset along the mean normal, every point
+// moved along its ray (the points are in the camera, the camera at the origin) onto the plane, then the corners like
+// fitPart() of the moved points; the depth errors move a point along its ray, so they do not tilt the plane like in the
+// least squares plane of fitPart() (the small faces); normal is the mean normal; invalid if fewer than 3 points remain
+PartFit fitSideWallByNormals(const std::vector<size_t> &pixels, const double *points, const float *normals,
+                             size_t normalStride);
 // mean distance of the corners of a from the nearest corner of b and of b from a (in the units of the points),
 // negative if either has none
 double cornerDistance(const std::vector<std::vector<double>> &a, const std::vector<std::vector<double>> &b);

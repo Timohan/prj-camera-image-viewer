@@ -37,12 +37,20 @@ bool DistanceModel::load(const std::string &filename)
         m_network.reset();
         return false;
     }
+    m_coordRays.clear();
+    // the joint model has no coordinates in forwardGroup(), it keeps the center outputs
+    if (config.objectOutput && config.objectCoordinates && config.cameraGroup <= 1
+        && !m_network->objectCoordinateRays(&m_coordRays)) {
+        m_coordRays.clear();
+        TG_ERROR_LOG(filename, "has the object coordinates but not the rays of its cameras, the box centers come from the center outputs");
+    }
     TG_DEBUG_LOG("Model", filename + ":", std::to_string(config.width) + "x" + std::to_string(config.height), "pixels,",
                  std::to_string(config.patchSize) + "x" + std::to_string(config.patchSize), "tokens,",
                  m_network->getParameterCount(), "weights,",
                  config.surfaceOutput ? "edges of the surfaces from the model" : "edges from the distance jumps",
                  config.geoInputs > 0 ? ", distances also from the other cameras (matching)" : "",
                  config.objectOutput ? ", objects of the pixels (cars and people)" : "",
+                 m_coordRays.empty() ? "" : ", box centers by the object coordinates",
                  config.cameraGroup > 1 ? ", joint model of " + std::to_string(config.cameraGroup) + " cameras" : std::string());
     return true;
 }
@@ -136,7 +144,7 @@ std::vector<DistanceModel::Prediction> DistanceModel::predict(const std::vector<
     const size_t pixels = static_cast<size_t>(config.width)*config.height;
     const int channels = config.inputChannels();
     struct Buffers {
-        std::vector<float> input, output, skyOutput, surfaceOutput, objectOutput;
+        std::vector<float> input, output, skyOutput, surfaceOutput, objectOutput, objectCoordOutput;
     };
     std::vector<Buffers> buffers(images.size());
     auto prepareImage = [&](size_t index) {
@@ -148,6 +156,7 @@ std::vector<DistanceModel::Prediction> DistanceModel::predict(const std::vector<
         buffer.skyOutput.assign(pixels, 0.0f);
         buffer.surfaceOutput.assign(config.surfaceOutput ? pixels*SURFACE_OUTPUT_COUNT : 0, 0.0f);
         buffer.objectOutput.assign(pixels*static_cast<size_t>(config.objectValues()), 0.0f);
+        buffer.objectCoordOutput.assign(m_coordRays.empty() ? 0 : pixels*OBJECT_COORD_COUNT, 0.0f);
         std::vector<float> &input = buffer.input;
         for (int y=0;y<image.rows;y++) {
             const cv::Vec3b *row = image.ptr<cv::Vec3b>(y);
@@ -172,6 +181,7 @@ std::vector<DistanceModel::Prediction> DistanceModel::predict(const std::vector<
         const std::vector<float> &skyOutput = buffers[index].skyOutput;
         const std::vector<float> &surfaceOutput = buffers[index].surfaceOutput;
         const std::vector<float> &objectOutput = buffers[index].objectOutput;
+        const std::vector<float> &objectCoordOutput = buffers[index].objectCoordOutput;
         Prediction &prediction = result[index];
         prediction.distances.resize(static_cast<size_t>(image.cols)*image.rows);
         prediction.sky.resize(prediction.distances.size());
@@ -204,6 +214,13 @@ std::vector<DistanceModel::Prediction> DistanceModel::predict(const std::vector<
                     for (int k=0;k<3;k++) {
                         object.center[k] = values[OBJECT_CENTER + k]*OBJECT_CENTER_SCALE;
                         object.size[k] = std::exp(values[OBJECT_SIZE + k]);
+                    }
+                    if (!objectCoordOutput.empty()) {
+                        // the point of the pixel minus its coordinates in its predicted box
+                        objectCenterByCoordinates(m_coordRays.data() + source*3,
+                                                  static_cast<float>(prediction.distances[pixel]/MM_PER_METER),
+                                                  objectCoordOutput.data() + source*OBJECT_COORD_COUNT, values,
+                                                  object.center);
                     }
                     const float length = std::hypot(values[OBJECT_HEADING], values[OBJECT_HEADING + 1]);
                     object.heading[0] = length > 0.0f ? values[OBJECT_HEADING]/length : 1.0f;
@@ -259,7 +276,8 @@ std::vector<DistanceModel::Prediction> DistanceModel::predict(const std::vector<
         VisionTransformer::Workspace workspace(*m_network);
         m_network->forward(&workspace, buffer.input.data(), buffer.output.data(), buffer.skyOutput.data(),
                            config.surfaceOutput ? buffer.surfaceOutput.data() : nullptr,
-                           config.objectOutput ? buffer.objectOutput.data() : nullptr);
+                           config.objectOutput ? buffer.objectOutput.data() : nullptr, nullptr,
+                           buffer.objectCoordOutput.empty() ? nullptr : buffer.objectCoordOutput.data());
         convertImage(index);
         // the buffers of the image are not needed anymore
         buffer = Buffers();

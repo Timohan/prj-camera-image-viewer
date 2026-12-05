@@ -1035,6 +1035,61 @@ PartFit fitPart(int type, const std::vector<size_t> &pixels, const double *point
     return fit;
 }
 
+/*!
+ * \brief fitSideWallByNormals
+ * see sub_surface.h
+ */
+PartFit fitSideWallByNormals(const std::vector<size_t> &pixels, const double *points, const float *normals,
+                             size_t normalStride)
+{
+    double n[3] = { 0.0, 0.0, 0.0 };
+    for (size_t pixel : pixels) {
+        for (int k=0;k<3;k++) {
+            n[k] += static_cast<double>(normals[pixel*normalStride + static_cast<size_t>(k)]);
+        }
+    }
+    const double length = std::sqrt(n[0]*n[0] + n[1]*n[1] + n[2]*n[2]);
+    if (pixels.size() < 3 || length <= 0.0) {
+        return PartFit();
+    }
+    for (double &value : n) {
+        value /= length;
+    }
+    auto dot = [](const double *a, const double *b) {
+        return a[0]*b[0] + a[1]*b[1] + a[2]*b[2];
+    };
+    std::vector<double> offsets;
+    offsets.reserve(pixels.size());
+    for (size_t pixel : pixels) {
+        offsets.push_back(dot(n, points + 3*pixel));
+    }
+    std::nth_element(offsets.begin(), offsets.begin() + static_cast<long>(offsets.size()/2), offsets.end());
+    const double offset = offsets[offsets.size()/2];
+    std::vector<double> moved;
+    moved.reserve(pixels.size()*3);
+    for (size_t pixel : pixels) {
+        const double *p = points + 3*pixel;
+        const double along = dot(n, p);
+        // a ray nearly in the plane would move its point far away
+        if (std::fabs(along) < 0.05*std::sqrt(dot(p, p))) {
+            continue;
+        }
+        for (int k=0;k<3;k++) {
+            moved.push_back(p[k]*offset/along);
+        }
+    }
+    std::vector<size_t> indices(moved.size()/3);
+    for (size_t i=0;i<indices.size();i++) {
+        indices[i] = i;
+    }
+    if (indices.size() < 3) {
+        return PartFit();
+    }
+    PartFit fit = fitPart(SUB_TYPE_SIDE_WALL, indices, moved.data(), nullptr, nullptr);
+    std::copy(n, n + 3, fit.normal);
+    return fit;
+}
+
 double cornerDistance(const std::vector<std::vector<double>> &a, const std::vector<std::vector<double>> &b)
 {
     if (a.empty() || b.empty()) {
