@@ -30,8 +30,9 @@
 // version 7 has the cameras after the weight tensors, version 8 has the geo inputs (geoInputs),
 // version 9 has the object output flag (objectOutput), version 10 has the joint model (cameraGroup, jointEvery) and the
 // object ids (objectIds), version 11 has the sub-surface output flag (subSurfaceOutput), version 12 the structure output,
-// version 13 the multiple ids, version 14 the object coordinates (objectCoordinates)
-#define MODEL_FILE_VERSION  14
+// version 13 the multiple ids, version 14 the object coordinates (objectCoordinates), version 15 the hidden objects
+// (hiddenObjects), version 16 the pooled object head (objectHead)
+#define MODEL_FILE_VERSION  16
 // a model file cannot have more cameras than this
 #define MODEL_MAX_CAMERAS   1000
 
@@ -61,7 +62,7 @@ VisionTransformer::VisionTransformer(const Config &config, unsigned int seed) :
     m_pixelInputCount(config.pixelWindow*config.pixelWindow*3),
     m_pixelOutputCount((config.skyOutput ? 2 : 1) + (config.surfaceOutput ? SURFACE_OUTPUT_COUNT : 0)
                        + config.objectValues() + config.subSurfaceValues() + config.structureValues()
-                       + config.multiIdValues() + config.objectCoordValues()
+                       + config.multiIdValues() + config.objectCoordValues() + config.hiddenValues()
                        + (config.twoDistances ? 2 : 0)),
     m_refineInputCount(config.refineWindow*config.refineWindow*config.pixelHidden),
     m_pixelWeight(-1), m_pixelBias(-1), m_pixelOutWeight(-1), m_pixelOutBias(-1),
@@ -115,6 +116,13 @@ VisionTransformer::VisionTransformer(const Config &config, unsigned int seed) :
         // the refine step starts as no correction
         m_refineOutWeight = addParameter(config.refineHidden*m_pixelOutputCount, 0.0f);
         m_refineOutBias = addParameter(m_pixelOutputCount, 0.0f);
+    }
+    if (config.pixelHidden > 0 && config.objectHead) {
+        // pooled object head: pixelHidden -> OBJECT_HEAD_HIDDEN (GELU) -> OBJECT_OUTPUT_COUNT, trained on the GPU
+        addLinearWeight(config.pixelHidden, OBJECT_HEAD_HIDDEN, &random);
+        addParameter(OBJECT_HEAD_HIDDEN, 0.0f);
+        addLinearWeight(OBJECT_HEAD_HIDDEN, OBJECT_OUTPUT_COUNT, &random);
+        addParameter(OBJECT_OUTPUT_COUNT, 0.0f);
     }
 }
 
@@ -1225,7 +1233,7 @@ bool VisionTransformer::objectCoordinateRays(std::vector<float> *rays) const
  * objectOutput (0 or 1, missing in version 1-8 files), cameraGroup, jointEvery, objectIds (0 or 1)
  * (missing in version 1-9 files), subSurfaceOutput (0 or 1, missing in version 1-10 files), structureOutput (0 or 1,
  * missing in version 1-11 files), multipleIds (0 or 1, missing in version 1-12 files), objectCoordinates (0 or 1,
- * missing in version 1-13 files),
+ * missing in version 1-13 files), hiddenObjects (0 or 1, missing in version 1-14 files), objectHead (0 or 1, missing in version 1-15 files),
  * float targetMean, targetScale (distance = exp(output*targetScale + targetMean) meters),
  * uint32_t count of the weight tensors, then for every tensor uint32_t count of the values and the float values,
  * uint32_t count of the cameras (missing in version 1-6 files), then for every camera uint32_t number, width, height,
@@ -1275,6 +1283,8 @@ bool VisionTransformer::save(const std::string &filename, float targetMean, floa
         writeInt32(m_config.structureOutput ? 1 : 0);
         writeInt32(m_config.multipleIds ? 1 : 0);
         writeInt32(m_config.objectCoordinates ? 1 : 0);
+        writeInt32(m_config.hiddenObjects ? 1 : 0);
+        writeInt32(m_config.objectHead ? 1 : 0);
         writeFloat(targetMean);
         writeFloat(targetScale);
         writeUint32(static_cast<uint32_t>(m_parameters.size()));
@@ -1412,6 +1422,18 @@ std::unique_ptr<VisionTransformer> VisionTransformer::load(const std::string &fi
         file.read(reinterpret_cast<char *>(&objectCoordinates), sizeof(objectCoordinates));
         config.objectCoordinates = objectCoordinates != 0;
     }
+    // versions 1-14 have no hidden objects
+    if (version >= 15) {
+        int32_t hiddenObjects = 0;
+        file.read(reinterpret_cast<char *>(&hiddenObjects), sizeof(hiddenObjects));
+        config.hiddenObjects = hiddenObjects != 0;
+    }
+    // versions 1-15 have no pooled object head
+    if (version >= 16) {
+        int32_t objectHead = 0;
+        file.read(reinterpret_cast<char *>(&objectHead), sizeof(objectHead));
+        config.objectHead = objectHead != 0;
+    }
     file.read(reinterpret_cast<char *>(targetMean), sizeof(*targetMean));
     file.read(reinterpret_cast<char *>(targetScale), sizeof(*targetScale));
     file.read(reinterpret_cast<char *>(&tensorCount), sizeof(tensorCount));
@@ -1431,7 +1453,8 @@ std::unique_ptr<VisionTransformer> VisionTransformer::load(const std::string &fi
         || config.cameraGroup < 1 || config.cameraGroup > static_cast<int>(MODEL_MAX_CAMERAS) || config.jointEvery < 1
         || (config.objectIds && !config.objectOutput) || (config.subSurfaceOutput && !config.objectOutput)
         || (config.structureOutput && !config.subSurfaceOutput) || (config.multipleIds && !config.subSurfaceOutput)
-        || (config.objectCoordinates && !config.objectOutput)) {
+        || (config.objectCoordinates && !config.objectOutput) || (config.hiddenObjects && !config.objectOutput)
+        || (config.objectHead && (!config.objectCoordinates || config.pixelHidden <= 0))) {
         TG_ERROR_LOG(filename, "has an invalid network size");
         return nullptr;
     }

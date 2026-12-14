@@ -867,4 +867,409 @@ PIXEL_LABEL_FUNCTION float objectCoordinateLoss(const float *values, const float
     return loss;
 }
 
+// hidden objects of every pixel (VisionTransformer::Config::hiddenObjects, --hiddenObjects): HIDDEN_OBJECT_SLOTS slots
+// after the object coordinates, slot k is the k'th nearest object behind the visible surface of the pixel ("HIDN" of
+// the data files of prj-camera-image-creator, Image::getHidden()). Every slot has the object outputs (OBJECT_OUTPUT_COUNT,
+// like the visible object of the pixel): the class logits, class 0 (the ground, never hidden) is "no hidden object",
+// then of a car or a person the box (center, heading, sizes). The loss of a slot is objectPixelLoss() with the target
+// of the hidden object (its row of the object table) or "none" (class 0), so a car fully behind a cube is learned by
+// the pixels of the cube in front of it. Slots of hidden objects without a target (surface numbers without an object
+// table row) have no loss.
+#define HIDDEN_OBJECT_SLOTS     4
+#define HIDDEN_OUTPUT_COUNT     (HIDDEN_OBJECT_SLOTS*OBJECT_OUTPUT_COUNT)
+// evaluation of a hidden object (CudaVisionTransformer::ImageObjects::hiddenCounts): its hidden pixels, the pixels
+// where a slot predicts its group (unknown object, car, person) and where its own slot predicts its class
+#define HIDDEN_EVAL_PIXELS      0
+#define HIDDEN_EVAL_GROUP       1
+#define HIDDEN_EVAL_CLASS       2
+#define HIDDEN_EVAL_VALUES      3
+// evaluation of a slot (ImageObjects::hiddenSlots): pixels with a hidden object, with a predicted one, with both
+#define HIDDEN_SLOT_TARGET      0
+#define HIDDEN_SLOT_PREDICTED   1
+#define HIDDEN_SLOT_BOTH        2
+#define HIDDEN_SLOT_EVAL_VALUES 3
+
+/*!
+ * \brief hiddenSlotTarget
+ * \param hidden HIDDEN_OBJECT_SLOTS surface numbers of the hidden objects of the pixel (0: none)
+ * \param slot the slot
+ * \param table OBJECT_TABLE_SIZE x OBJECT_TABLE_VALUES object targets of the image
+ * \param none OBJECT_TABLE_VALUES zeros: the target of an empty slot (class 0)
+ * \return the target of the slot, nullptr if the hidden object has no target
+ */
+PIXEL_LABEL_FUNCTION const float *hiddenSlotTarget(const uint8_t *hidden, int slot, const float *table, const float *none)
+{
+    const int surface = hidden[slot];
+    if (surface == 0) {
+        return none;
+    }
+    const float *target = table + surface*OBJECT_TABLE_VALUES;
+    return target[0] >= 1.0f ? target : nullptr;
+}
+
+/*!
+ * \brief hiddenObjectLoss
+ * \param values HIDDEN_OUTPUT_COUNT outputs of the pixel
+ * \param hidden HIDDEN_OBJECT_SLOTS surface numbers of the hidden objects of the pixel (0: none), nullptr: no loss
+ * \param table OBJECT_TABLE_SIZE x OBJECT_TABLE_VALUES object targets of the image
+ * \param gradient returns HIDDEN_OUTPUT_COUNT derivatives of the loss
+ * \return loss
+ */
+PIXEL_LABEL_FUNCTION float hiddenObjectLoss(const float *values, const uint8_t *hidden, const float *table, float *gradient)
+{
+    float none[OBJECT_TABLE_VALUES];
+    for (int i=0;i<OBJECT_TABLE_VALUES;i++) {
+        none[i] = 0.0f;
+    }
+    float loss = 0.0f;
+    for (int slot=0;slot<HIDDEN_OBJECT_SLOTS;slot++) {
+        const float *target = hidden && table ? hiddenSlotTarget(hidden, slot, table, none) : nullptr;
+        loss += objectPixelLoss(values + slot*OBJECT_OUTPUT_COUNT, target, gradient + slot*OBJECT_OUTPUT_COUNT);
+    }
+    return loss;
+}
+
+// shape consistency loss of the cars and the people (--shapeLoss, ImageTrainer::Settings::shapeLoss, needs the object
+// coordinates): every pixel of a car or a person gives the center of the box of its object from its predicted distance,
+// its object coordinates and its box (objectCenterByCoordinates()), and these centers of all pixels of the object in the
+// image must be the same point. The loss is SHAPE_LOSS_WEIGHT*Huber loss (SHAPE_DELTA) of every axis of the center of
+// the pixel minus the mean center of the object, divided by the true distance of the pixel (relative, like the log
+// distances). It does not ask for the true center (the distance, coordinate and box losses do): it penalizes the pixels
+// that disagree with the other pixels of their object, so the network draws the object as one shape (a person or a car
+// with rough or flying pixels has centers that scatter), like the viewer reshape (key p) does after the prediction.
+// The mean is treated as a constant (with squared errors its gradient would sum to 0). Objects with fewer than
+// SHAPE_MIN_PIXELS pixels in the image have no loss.
+#define SHAPE_LOSS_WEIGHT       1.0f
+#define SHAPE_DELTA             0.1f
+#define SHAPE_MIN_PIXELS        20
+
+/*!
+ * \brief shapeLoss
+ * \param ray unit ray of the pixel in the camera (x right, y down, z forward)
+ * \param meters predicted distance of the pixel along the ray (exp(distance output*targetScale + targetMean))
+ * \param targetScale the distance output is normalized with it, d meters/d output = meters*targetScale
+ * \param coordinates OBJECT_COORD_COUNT predicted object coordinates of the pixel
+ * \param values object outputs of the pixel (OBJECT_HEADING and OBJECT_SIZE are used)
+ * \param mean mean center of the object (objectCenterByCoordinates() of its pixels), m
+ * \param trueMeters true distance of the pixel, the errors are divided by it
+ * \param distanceGradient returns the derivative of the loss by the distance output
+ * \param coordGradient returns the OBJECT_COORD_COUNT derivatives by the coordinates
+ * \param headingGradient returns the 2 derivatives by the heading outputs (cos, sin)
+ * \param sizeGradient returns the 3 derivatives by the size outputs (logarithms of the sizes)
+ * \return loss
+ */
+PIXEL_LABEL_FUNCTION float shapeLoss(const float *ray, float meters, float targetScale, const float *coordinates,
+                                     const float *values, const float *mean, float trueMeters, float *distanceGradient,
+                                     float *coordGradient, float *headingGradient, float *sizeGradient)
+{
+    float center[3];
+    objectCenterByCoordinates(ray, meters, coordinates, values, center);
+    float loss = 0.0f, g[3];
+    for (int i=0;i<3;i++) {
+        float d;
+        loss += SHAPE_LOSS_WEIGHT*distanceLoss((center[i] - mean[i])/trueMeters, SHAPE_DELTA, &d);
+        g[i] = SHAPE_LOSS_WEIGHT*d/trueMeters;      // derivative of the loss by center[i]
+    }
+    // center = meters*ray - local0*right - local2*front + (0, local1, 0), local = coordinates*sizes
+    const float hc = values[OBJECT_HEADING], hs = values[OBJECT_HEADING + 1];
+    const float length = sqrtf(hc*hc + hs*hs);
+    const float c = length > 0.0f ? hc/length : 1.0f, s = length > 0.0f ? hs/length : 0.0f;
+    const float front[3] = { s, 0.0f, c };
+    const float right[3] = { c, 0.0f, -s };
+    float local[3], size[3];
+    for (int i=0;i<3;i++) {
+        size[i] = expf(values[OBJECT_SIZE + i]);
+        local[i] = coordinates[i]*size[i];
+    }
+    *distanceGradient = (g[0]*ray[0] + g[1]*ray[1] + g[2]*ray[2])*meters*targetScale;
+    const float dLocal[3] = { -(g[0]*right[0] + g[2]*right[2]), g[1], -(g[0]*front[0] + g[2]*front[2]) };
+    for (int i=0;i<3;i++) {
+        coordGradient[i] = dLocal[i]*size[i];
+        sizeGradient[i] = dLocal[i]*local[i];
+    }
+    // center x = ... - local0*c - local2*s, center z = ... + local0*s - local2*c, then c and s by the raw heading outputs
+    const float dc = -g[0]*local[0] - g[2]*local[2];
+    const float ds = -g[0]*local[2] + g[2]*local[0];
+    if (length > 1e-6f) {
+        const float cube = length*length*length;
+        headingGradient[0] = (dc*hs*hs - ds*hc*hs)/cube;
+        headingGradient[1] = (ds*hc*hc - dc*hc*hs)/cube;
+    } else {
+        headingGradient[0] = 0.0f;
+        headingGradient[1] = 0.0f;
+    }
+    return loss;
+}
+
+// model loss of the cars and the people (--modelLoss=<shapes file>, ImageTrainer::Settings::modelShapes, needs the object
+// coordinates): the real shapes of the generated cars and people (prj-camera-image-creator --writeModelShapes, as signed
+// distance grids of model_shapes.h) are put into the predicted box of every car and person of the image (the means of
+// the center, heading and size outputs of its pixels) and compared with the true points of the image:
+// - every true point of the object (true distance along the ray of its pixel) must be on the surface of the shape
+//   (MODEL_LOSS_WEIGHT*Huber loss of the signed distance in the box coordinates, delta MODEL_SURFACE_DELTA),
+// - the ray of every pixel near the object (its true pixels with a margin of MODEL_WINDOW_MARGIN of their width and
+//   height) must not go through the shape before the true point of the pixel (the free space, the sky is free to
+//   MODEL_SKY_METERS): MODEL_LOSS_WEIGHT*squared depth in the shape of MODEL_FREE_SAMPLES points of the ray. What is
+//   behind a nearer surface (a cube or a person in front of a car) is hidden and has no loss, the shape can be there.
+// The true points are used, so the loss trains only the box (center, heading, sizes), not the distances. The gradients
+// of the box of an object are shared by its pixels (the mean). Objects with fewer than MODEL_MIN_PIXELS pixels in the
+// image have no loss.
+#define MODEL_SHAPE_COUNT       6
+#define MODEL_GRID_SIZE         64
+#define MODEL_GRID_HALF         0.6f    // the grids cover -0.6..0.6 of the box coordinates, the box is -0.5..0.5
+#define MODEL_LOSS_WEIGHT       0.1f
+#define MODEL_SURFACE_DELTA     0.05f
+#define MODEL_FREE_SAMPLES      8
+#define MODEL_FREE_MARGIN       0.05f   // m, the free space ends this much (or MODEL_FREE_RELATIVE of the distance) before the true point
+#define MODEL_FREE_RELATIVE     0.02f
+#define MODEL_FREE_TOLERANCE    0.02f   // depth in the shape (box coordinates) that has no loss (the grid is not exact)
+#define MODEL_MIN_PIXELS        20
+#define MODEL_WINDOW_MARGIN     0.25f
+#define MODEL_SKY_METERS        1000.0f
+// sums of an object for its box: center x/y/z (m), heading cos/sin outputs, logarithms of the sizes, count of the pixels
+#define MODEL_SUM_VALUES        9
+// gradient of the box of an object: center x/y/z (m), heading cos/sin outputs (of their mean), logarithms of the sizes
+#define MODEL_POSE_GRADIENTS    8
+
+// pooled object head (VisionTransformer::Config::objectHead, --objectHead): the hidden values of the pixel head (after
+// GELU) of the pixels of a car or a person are pooled (mean) by the object, and a small MLP (OBJECT_HEAD_HIDDEN, GELU)
+// gives the object outputs (OBJECT_OUTPUT_COUNT: class, center, heading, sizes) once for the whole object: first the
+// object, then the object coordinates of its pixels. The training pools by the true objects (objectPixelLoss() of the
+// head output weighted by the pixels of the object, objects of at least OBJECT_HEAD_MIN_PIXELS pixels). The model loss
+// uses the box of the head instead of the means of the pixels and also the hidden points of the object (where the ray
+// of a pixel enters it behind the visible surface, the creator's hidden objects): the hidden point must be on the
+// surface of the shape, the ray is free to it, and a ray that has fewer than HIDDEN_OBJECT_SLOTS hidden objects and not
+// the object does not go through the object at all. With objectGate the object coordinate loss of a pixel is weighted
+// by the probability of the right group (car or person) of its class outputs (objectGroupProbability()), so the
+// coordinates learn where the object is already found.
+#define OBJECT_HEAD_HIDDEN      64
+#define OBJECT_HEAD_MIN_PIXELS  10
+// fit loss (--fitLoss, needs the object head): the math of the fit of the test in the training. Every visible pixel of a
+// car or a person (with the head) rebuilds its true point from its object coordinates and the box of the head (center +
+// heading rotation of coordinates times sizes): FIT_LOSS_WEIGHT*Huber loss (delta FIT_LOSS_DELTA m) of every axis of the
+// error, the gradients go to the coordinates and to the box of the head, so left and right or front and back of the
+// coordinates and the heading must agree. And the coordinates of the pixel must be on the surface of the real shape of
+// its class: FIT_SHAPE_WEIGHT*Huber loss of the signed distance (box coordinates, delta MODEL_SURFACE_DELTA).
+#define FIT_LOSS_WEIGHT         0.1f
+#define FIT_LOSS_DELTA          0.1f
+#define FIT_SHAPE_WEIGHT        0.1f
+
+/*!
+ * \brief objectGroupProbability
+ * \param values class logits (OBJECT_CLASS_COUNT) of a pixel
+ * \param objectClass true class
+ * \return softmax probability of the classes of the same group (the cars: the first 3 box classes, the people: the
+ * others) as the true class, or of the true class if it is not a car or a person
+ */
+PIXEL_LABEL_FUNCTION float objectGroupProbability(const float *values, int objectClass)
+{
+    float largest = values[0];
+    for (int i=1;i<OBJECT_CLASS_COUNT;i++) {
+        largest = fmaxf(largest, values[i]);
+    }
+    const int group = objectClass < OBJECT_FIRST_BOX_CLASS ? -1 : (objectClass < OBJECT_FIRST_BOX_CLASS + 3 ? 0 : 1);
+    float sum = 0.0f, part = 0.0f;
+    for (int i=0;i<OBJECT_CLASS_COUNT;i++) {
+        const float e = expf(values[i] - largest);
+        sum += e;
+        const int g = i < OBJECT_FIRST_BOX_CLASS ? -1 : (i < OBJECT_FIRST_BOX_CLASS + 3 ? 0 : 1);
+        if (group < 0 ? i == objectClass : g == group) {
+            part += e;
+        }
+    }
+    return part/sum;
+}
+
+/*!
+ * \brief modelSdf
+ * \param grid signed distance grid of the shape (buildModelGrids())
+ * \param q point in the box coordinates (x right, y up, z front, the box is -0.5..0.5)
+ * \param gradient returns the derivatives of the distance by q
+ * \return signed distance to the surface of the shape in the box coordinates, negative inside (trilinear, outside of
+ * the grid the distance to the grid is added)
+ */
+PIXEL_LABEL_FUNCTION float modelSdf(const float *grid, const float *q, float *gradient)
+{
+    const int n = MODEL_GRID_SIZE;
+    const float step = 2.0f*MODEL_GRID_HALF/(n - 1);
+    float c[3], outside[3], f[3];
+    int i0[3];
+    float outsideLength = 0.0f;
+    for (int k=0;k<3;k++) {
+        c[k] = fminf(MODEL_GRID_HALF, fmaxf(-MODEL_GRID_HALF, q[k]));
+        outside[k] = q[k] - c[k];
+        outsideLength += outside[k]*outside[k];
+        const float u = (c[k] + MODEL_GRID_HALF)/step;
+        const int floor = static_cast<int>(floorf(u));
+        const int i = floor < 0 ? 0 : (floor > n - 2 ? n - 2 : floor);
+        i0[k] = i;
+        f[k] = fminf(1.0f, fmaxf(0.0f, u - i));
+    }
+    outsideLength = sqrtf(outsideLength);
+    const float v000 = grid[(static_cast<size_t>(i0[2])*n + (i0[1]))*n + (i0[0])], v100 = grid[(static_cast<size_t>(i0[2])*n + (i0[1]))*n + (i0[0] + 1)];
+    const float v010 = grid[(static_cast<size_t>(i0[2])*n + (i0[1] + 1))*n + (i0[0])], v110 = grid[(static_cast<size_t>(i0[2])*n + (i0[1] + 1))*n + (i0[0] + 1)];
+    const float v001 = grid[(static_cast<size_t>(i0[2] + 1)*n + (i0[1]))*n + (i0[0])], v101 = grid[(static_cast<size_t>(i0[2] + 1)*n + (i0[1]))*n + (i0[0] + 1)];
+    const float v011 = grid[(static_cast<size_t>(i0[2] + 1)*n + (i0[1] + 1))*n + (i0[0])], v111 = grid[(static_cast<size_t>(i0[2] + 1)*n + (i0[1] + 1))*n + (i0[0] + 1)];
+    const float x0 = v000 + f[0]*(v100 - v000), x1 = v010 + f[0]*(v110 - v010);
+    const float x2 = v001 + f[0]*(v101 - v001), x3 = v011 + f[0]*(v111 - v011);
+    const float y0 = x0 + f[1]*(x1 - x0), y1 = x2 + f[1]*(x3 - x2);
+    float value = y0 + f[2]*(y1 - y0);
+    gradient[0] = ((1.0f - f[2])*((1.0f - f[1])*(v100 - v000) + f[1]*(v110 - v010))
+                   + f[2]*((1.0f - f[1])*(v101 - v001) + f[1]*(v111 - v011)))/step;
+    gradient[1] = ((1.0f - f[2])*(x1 - x0) + f[2]*(x3 - x2))/step;
+    gradient[2] = (y1 - y0)/step;
+    for (int k=0;k<3;k++) {
+        if (outside[k] != 0.0f) {
+            gradient[k] = 0.0f;
+        }
+    }
+    if (outsideLength > 0.0f) {
+        value += outsideLength;
+        for (int k=0;k<3;k++) {
+            gradient[k] += outside[k]/outsideLength;
+        }
+    }
+    return value;
+}
+
+// box of an object for the model loss (from the MODEL_SUM_VALUES sums of its pixels)
+struct ModelPose {
+    float center[3];    // m, camera (x right, y down, z forward)
+    float hc, hs;       // mean heading outputs
+    float c, s;         // heading (cos, sin) of the front, normalized
+    float size[3];      // m
+};
+
+PIXEL_LABEL_FUNCTION ModelPose modelPose(const float *sums)
+{
+    ModelPose pose;
+    const float n = fmaxf(1.0f, sums[8]);
+    for (int k=0;k<3;k++) {
+        pose.center[k] = sums[k]/n;
+        pose.size[k] = expf(sums[5 + k]/n);
+    }
+    pose.hc = sums[3]/n;
+    pose.hs = sums[4]/n;
+    const float length = sqrtf(pose.hc*pose.hc + pose.hs*pose.hs);
+    pose.c = length > 0.0f ? pose.hc/length : 1.0f;
+    pose.s = length > 0.0f ? pose.hs/length : 0.0f;
+    return pose;
+}
+
+// the point (m, camera) in the box coordinates of the pose (like objectCoordinateTarget(), without the clamp)
+PIXEL_LABEL_FUNCTION void modelBoxPoint(const ModelPose &pose, const float *point, float *q)
+{
+    const float ox = point[0] - pose.center[0], oy = point[1] - pose.center[1], oz = point[2] - pose.center[2];
+    q[0] = (ox*pose.c - oz*pose.s)/pose.size[0];
+    q[1] = -oy/pose.size[1];
+    q[2] = (ox*pose.s + oz*pose.c)/pose.size[2];
+}
+
+/*!
+ * \brief modelPoseGradient
+ * adds the derivatives of a loss by the box to poseGradient (MODEL_POSE_GRADIENTS) from its derivatives gq by the box
+ * coordinates q of the point (m, camera)
+ */
+PIXEL_LABEL_FUNCTION void modelPoseGradient(const ModelPose &pose, const float *point, const float *q, const float *gq,
+                                            float *poseGradient)
+{
+    const float ox = point[0] - pose.center[0], oz = point[2] - pose.center[2];
+    float gl[3];
+    for (int k=0;k<3;k++) {
+        gl[k] = gq[k]/pose.size[k];         // by the local coordinates (m)
+        poseGradient[5 + k] -= gq[k]*q[k];  // q = local/exp(log size)
+    }
+    // local0 = ox*c - oz*s, local1 = -oy, local2 = ox*s + oz*c, the offset is the point minus the center
+    poseGradient[0] -= gl[0]*pose.c + gl[2]*pose.s;
+    poseGradient[1] += gl[1];
+    poseGradient[2] -= -gl[0]*pose.s + gl[2]*pose.c;
+    const float dc = gl[0]*ox + gl[2]*oz;
+    const float ds = -gl[0]*oz + gl[2]*ox;
+    const float hc = pose.hc, hs = pose.hs;
+    const float length = sqrtf(hc*hc + hs*hs);
+    if (length > 1e-6f) {
+        const float cube = length*length*length;
+        poseGradient[3] += (dc*hs*hs - ds*hc*hs)/cube;
+        poseGradient[4] += (ds*hc*hc - dc*hc*hs)/cube;
+    }
+}
+
+/*!
+ * \brief modelSurfaceLoss
+ * the true point of a pixel of the object must be on the surface of its shape
+ * \param grid signed distance grid of the class of the object
+ * \param point true point of the pixel (m, camera)
+ * \param poseGradient the derivatives by the box are added to it
+ * \return loss
+ */
+PIXEL_LABEL_FUNCTION float modelSurfaceLoss(const float *grid, const ModelPose &pose, const float *point, float *poseGradient)
+{
+    float q[3], g[3];
+    modelBoxPoint(pose, point, q);
+    const float distance = modelSdf(grid, q, g);
+    float d;
+    const float loss = MODEL_LOSS_WEIGHT*distanceLoss(distance, MODEL_SURFACE_DELTA, &d);
+    const float gq[3] = { MODEL_LOSS_WEIGHT*d*g[0], MODEL_LOSS_WEIGHT*d*g[1], MODEL_LOSS_WEIGHT*d*g[2] };
+    modelPoseGradient(pose, point, q, gq, poseGradient);
+    return loss;
+}
+
+/*!
+ * \brief modelFreeLoss
+ * the ray of a pixel must not go through the shape before the true point of the pixel (the free space)
+ * \param grid signed distance grid of the class of the object
+ * \param ray unit ray of the pixel (camera)
+ * \param freeMeters the ray is free from the camera to this distance (m)
+ * \param poseGradient the derivatives by the box are added to it
+ * \return loss
+ */
+PIXEL_LABEL_FUNCTION float modelFreeLoss(const float *grid, const ModelPose &pose, const float *ray, float freeMeters,
+                                         float *poseGradient)
+{
+    // the part of the ray in the box (with the tolerance), the box coordinates are linear along the ray
+    const float zero[3] = { 0.0f, 0.0f, 0.0f };
+    float q0[3], q1[3];
+    modelBoxPoint(pose, zero, q0);
+    modelBoxPoint(pose, ray, q1);
+    float t0 = 0.0f, t1 = freeMeters;
+    const float limit = 0.5f + MODEL_FREE_TOLERANCE;
+    for (int k=0;k<3;k++) {
+        const float dq = q1[k] - q0[k];
+        if (fabsf(dq) < 1e-9f) {
+            if (fabsf(q0[k]) > limit) {
+                return 0.0f;
+            }
+            continue;
+        }
+        float a = (-limit - q0[k])/dq, b = (limit - q0[k])/dq;
+        if (a > b) {
+            const float swap = a;
+            a = b;
+            b = swap;
+        }
+        t0 = fmaxf(t0, a);
+        t1 = fminf(t1, b);
+    }
+    if (t0 >= t1) {
+        return 0.0f;
+    }
+    float loss = 0.0f;
+    for (int j=0;j<MODEL_FREE_SAMPLES;j++) {
+        const float t = t0 + (j + 0.5f)*(t1 - t0)/MODEL_FREE_SAMPLES;
+        const float point[3] = { t*ray[0], t*ray[1], t*ray[2] };
+        float q[3], g[3];
+        modelBoxPoint(pose, point, q);
+        const float depth = -modelSdf(grid, q, g) - MODEL_FREE_TOLERANCE;
+        if (depth <= 0.0f) {
+            continue;
+        }
+        loss += MODEL_LOSS_WEIGHT*depth*depth/MODEL_FREE_SAMPLES;
+        // d loss/d q = weight*2*depth*(-g)/samples
+        const float factor = -MODEL_LOSS_WEIGHT*2.0f*depth/MODEL_FREE_SAMPLES;
+        const float gq[3] = { factor*g[0], factor*g[1], factor*g[2] };
+        modelPoseGradient(pose, point, q, gq, poseGradient);
+    }
+    return loss;
+}
+
 #endif // PIXEL_LABEL_H
