@@ -1272,4 +1272,150 @@ PIXEL_LABEL_FUNCTION float modelFreeLoss(const float *grid, const ModelPose &pos
     return loss;
 }
 
+// lights of every pixel (VisionTransformer::Config::lights, --lights, after the hidden objects): the spot lights of the
+// scene ("LGHT" of the data files of prj-camera-image-creator, Image::getLightSources()). Every pixel learns how much
+// light of the spot lights comes to its point without the shadows (LIGHT_AMOUNT: the sum of strength*light of the spot
+// lights, the strength is the mean of the color of a light, 0 outside every cone) and how much of it the shadows take
+// away (LIGHT_SHADOW: the light without the shadows - the light that the point gets), so a shadow is a darker area of
+// the same plane and the cone of a light a brighter area; then the logits of "lit" (LIGHT_AMOUNT at least
+// LIGHT_LIT_MIN) and "in a shadow" (LIGHT_SHADOW at least LIGHT_SHADOW_MIN); then of the strongest spot light of the
+// point (the largest strength*light without the shadows, at least LIGHT_STRONGEST_MIN, so also a point in its
+// shadow): its origin in the camera (x right, y down, z forward, in LIGHT_POSITION_SCALE m), its direction (unit vector
+// in the camera, where it points to), its cone (outer and inner angle, radians) and its color (r, g, b with the
+// strength); last the ambient light of the scene (r, g, b, every pixel).
+#define LIGHT_AMOUNT            0
+#define LIGHT_SHADOW            1
+#define LIGHT_LIT               2
+#define LIGHT_SHADED            3
+#define LIGHT_ORIGIN            4
+#define LIGHT_DIRECTION         7
+#define LIGHT_CONE              10
+#define LIGHT_COLOR             12
+#define LIGHT_AMBIENT           15
+#define LIGHT_OUTPUT_COUNT      18
+#define LIGHT_POSITION_SCALE    10.0f
+#define LIGHT_LIT_MIN           0.1f
+#define LIGHT_SHADOW_MIN        0.1f
+#define LIGHT_STRONGEST_MIN     0.05f
+// the light targets of a pixel (ImageSamples::getLightTarget(), CompactImages::getLights()): LIGHT_AMOUNT and
+// LIGHT_SHADOW as bytes (value*LIGHT_BYTE_SCALE, 0-5.1) and the index of the strongest light (LIGHT_NONE: none)
+#define LIGHT_PIXEL_VALUES      3
+#define LIGHT_BYTE_SCALE        50.0f
+#define LIGHT_NONE              255
+// the light table of an image (ImageSamples::getLightTable()): LIGHT_TABLE_SIZE rows of the spot lights (origin in the
+// camera in LIGHT_POSITION_SCALE m, unit direction, outer and inner angle in radians, color, 1 if the light is there),
+// then the row of the ambient light (r, g, b, 1 if known); not mirrored: lightPixelLoss() mirrors the x
+#define LIGHT_TABLE_SIZE        4
+#define LIGHT_TABLE_ORIGIN      0
+#define LIGHT_TABLE_DIRECTION   3
+#define LIGHT_TABLE_CONE        6
+#define LIGHT_TABLE_COLOR       8
+#define LIGHT_TABLE_VALID       11
+#define LIGHT_TABLE_VALUES      12
+#define LIGHT_TABLE_FLOATS      ((LIGHT_TABLE_SIZE + 1)*LIGHT_TABLE_VALUES)
+// squared errors of the amounts, the cone, the color and the ambient light, binary cross-entropy of the logits, Huber
+// loss of the origin (LIGHT_ORIGIN_DELTA 0.1 is 1 m), squared error of the direction
+#define LIGHT_AMOUNT_LOSS_WEIGHT    0.1f
+#define LIGHT_CLASS_LOSS_WEIGHT     0.1f
+#define LIGHT_ORIGIN_LOSS_WEIGHT    0.1f
+#define LIGHT_ORIGIN_DELTA          0.1f
+#define LIGHT_DIRECTION_LOSS_WEIGHT 0.05f
+#define LIGHT_CONE_LOSS_WEIGHT      0.1f
+#define LIGHT_COLOR_LOSS_WEIGHT     0.1f
+#define LIGHT_AMBIENT_LOSS_WEIGHT   0.1f
+// evaluation of the lights of an image (CudaVisionTransformer::ImageObjects::lightSums): the pixels, of "lit" the
+// pixels of the target, of the prediction and of both, the same of "in a shadow", the sums of the absolute errors of
+// LIGHT_AMOUNT and LIGHT_SHADOW, the sums of the predicted ambient light (r, g, b); then of every light of the table
+// (LIGHT_EVAL_LIGHT values): its pixels (where it is the strongest), the sums of their predicted origin (m, not
+// mirrored), of the unit predicted direction, of the predicted outer and inner angle (degrees) and of the predicted
+// color, and the sum of the distances of their predicted origins from the true one (m)
+#define LIGHT_EVAL_PIXELS       0
+#define LIGHT_EVAL_LIT          1
+#define LIGHT_EVAL_SHADOW       4
+#define LIGHT_EVAL_AMOUNT_ERROR 7
+#define LIGHT_EVAL_SHADOW_ERROR 8
+#define LIGHT_EVAL_AMBIENT      9
+#define LIGHT_EVAL_FIRST_LIGHT  12
+#define LIGHT_EVAL_L_PIXELS     0
+#define LIGHT_EVAL_L_ORIGIN     1
+#define LIGHT_EVAL_L_DIRECTION  4
+#define LIGHT_EVAL_L_CONE       7
+#define LIGHT_EVAL_L_COLOR      9
+#define LIGHT_EVAL_L_ORIGIN_ERROR 12
+#define LIGHT_EVAL_LIGHT        13
+#define LIGHT_EVAL_VALUES       (LIGHT_EVAL_FIRST_LIGHT + LIGHT_TABLE_SIZE*LIGHT_EVAL_LIGHT)
+
+// weight*binary cross-entropy of a logit (gradient = its derivative)
+PIXEL_LABEL_FUNCTION float lightLogitLoss(float logit, bool positive, float weight, float *gradient)
+{
+    const float probability = 1.0f/(1.0f + expf(-logit));
+    *gradient = weight*(probability - (positive ? 1.0f : 0.0f));
+    return weight*(logf(1.0f + expf(-fabsf(logit))) + fmaxf(logit, 0.0f) - (positive ? logit : 0.0f));
+}
+
+/*!
+ * \brief lightPixelLoss
+ * \param values LIGHT_OUTPUT_COUNT outputs of the pixel
+ * \param pixel LIGHT_PIXEL_VALUES light targets of the pixel, nullptr: no loss
+ * \param table LIGHT_TABLE_FLOATS light table of the image (not mirrored), nullptr: no loss
+ * \param mirrored the image is mirrored: the x of the origin and of the direction change sign
+ * \param gradient returns LIGHT_OUTPUT_COUNT derivatives of the loss
+ * \return loss
+ */
+PIXEL_LABEL_FUNCTION float lightPixelLoss(const float *values, const uint8_t *pixel, const float *table, bool mirrored,
+                                          float *gradient)
+{
+    for (int i=0;i<LIGHT_OUTPUT_COUNT;i++) {
+        gradient[i] = 0.0f;
+    }
+    if (!pixel || !table) {
+        return 0.0f;
+    }
+    const float amount = static_cast<float>(pixel[0])/LIGHT_BYTE_SCALE;
+    const float shadow = static_cast<float>(pixel[1])/LIGHT_BYTE_SCALE;
+    float loss = 0.0f;
+    const float targets[2] = { amount, shadow };
+    for (int i=0;i<2;i++) {
+        const float error = values[LIGHT_AMOUNT + i] - targets[i];
+        loss += LIGHT_AMOUNT_LOSS_WEIGHT*error*error;
+        gradient[LIGHT_AMOUNT + i] = LIGHT_AMOUNT_LOSS_WEIGHT*2.0f*error;
+    }
+    loss += lightLogitLoss(values[LIGHT_LIT], amount >= LIGHT_LIT_MIN, LIGHT_CLASS_LOSS_WEIGHT, gradient + LIGHT_LIT);
+    loss += lightLogitLoss(values[LIGHT_SHADED], shadow >= LIGHT_SHADOW_MIN, LIGHT_CLASS_LOSS_WEIGHT, gradient + LIGHT_SHADED);
+    const float *ambient = table + LIGHT_TABLE_SIZE*LIGHT_TABLE_VALUES;
+    if (ambient[3] > 0.5f) {
+        for (int i=0;i<3;i++) {
+            const float error = values[LIGHT_AMBIENT + i] - ambient[i];
+            loss += LIGHT_AMBIENT_LOSS_WEIGHT*error*error;
+            gradient[LIGHT_AMBIENT + i] = LIGHT_AMBIENT_LOSS_WEIGHT*2.0f*error;
+        }
+    }
+    const int light = pixel[2];
+    if (light >= LIGHT_TABLE_SIZE || table[light*LIGHT_TABLE_VALUES + LIGHT_TABLE_VALID] < 0.5f) {
+        return loss;
+    }
+    const float *target = table + light*LIGHT_TABLE_VALUES;
+    const float sign = mirrored ? -1.0f : 1.0f;
+    for (int i=0;i<3;i++) {
+        float g;
+        const float origin = (i == 0 ? sign : 1.0f)*target[LIGHT_TABLE_ORIGIN + i];
+        loss += LIGHT_ORIGIN_LOSS_WEIGHT*distanceLoss(values[LIGHT_ORIGIN + i] - origin, LIGHT_ORIGIN_DELTA, &g);
+        gradient[LIGHT_ORIGIN + i] = LIGHT_ORIGIN_LOSS_WEIGHT*g;
+        const float error = values[LIGHT_DIRECTION + i] - (i == 0 ? sign : 1.0f)*target[LIGHT_TABLE_DIRECTION + i];
+        loss += LIGHT_DIRECTION_LOSS_WEIGHT*error*error;
+        gradient[LIGHT_DIRECTION + i] = LIGHT_DIRECTION_LOSS_WEIGHT*2.0f*error;
+    }
+    for (int i=0;i<2;i++) {
+        const float error = values[LIGHT_CONE + i] - target[LIGHT_TABLE_CONE + i];
+        loss += LIGHT_CONE_LOSS_WEIGHT*error*error;
+        gradient[LIGHT_CONE + i] = LIGHT_CONE_LOSS_WEIGHT*2.0f*error;
+    }
+    for (int i=0;i<3;i++) {
+        const float error = values[LIGHT_COLOR + i] - target[LIGHT_TABLE_COLOR + i];
+        loss += LIGHT_COLOR_LOSS_WEIGHT*error*error;
+        gradient[LIGHT_COLOR + i] = LIGHT_COLOR_LOSS_WEIGHT*2.0f*error;
+    }
+    return loss;
+}
+
 #endif // PIXEL_LABEL_H

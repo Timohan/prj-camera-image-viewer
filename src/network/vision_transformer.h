@@ -94,12 +94,16 @@ public:
         bool objectHead = false;        // true: the pooled object head (OBJECT_HEAD_HIDDEN of pixel_label.h) gives the
                                         // object outputs of a whole car or person from the pixel head hidden values of
                                         // its pixels, needs objectCoordinates and the pixel head, trained on the GPU
+        bool lights = false;            // true: every pixel has also the lights (LIGHT_OUTPUT_COUNT of pixel_label.h:
+                                        // the light and the shadow of the point, its strongest spot light and the
+                                        // ambient light) after the hidden objects, needs the pixel head, trained on the GPU
         int objectValues() const { return objectOutput ? objectOutputCount(objectIds) : 0; }
         int subSurfaceValues() const { return subSurfaceOutput ? SUB_SURFACE_OUTPUT_COUNT : 0; }
         int structureValues() const { return structureOutput ? STRUCTURE_OUTPUT_COUNT : 0; }
         int multiIdValues() const { return multipleIds ? MULTI_ID_OUTPUT_COUNT : 0; }
         int objectCoordValues() const { return objectCoordinates ? OBJECT_COORD_COUNT : 0; }
         int hiddenValues() const { return hiddenObjects ? HIDDEN_OUTPUT_COUNT : 0; }
+        int lightValues() const { return lights ? LIGHT_OUTPUT_COUNT : 0; }
         int inputChannels() const { return 3 + geoInputs; }
         // true if the block l sees the tokens of all images of the scene
         bool jointLayer(int l) const { return cameraGroup > 1 && jointEvery > 0 && (l + 1)%jointEvery == 0; }
@@ -293,6 +297,7 @@ public:
     int multiIdOffset() const { return structureOffset() + m_config.structureValues(); }
     int objectCoordOffset() const { return multiIdOffset() + m_config.multiIdValues(); }
     int hiddenOffset() const { return objectCoordOffset() + m_config.objectCoordValues(); }
+    int lightOffset() const { return hiddenOffset() + m_config.hiddenValues(); }
 };
 
 #endif // VISION_TRANSFORMER_H
